@@ -1,0 +1,648 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const CODE_GS_PATH = path.resolve(__dirname, '../Code.gs');
+const CODE_GS_SOURCE = fs.readFileSync(CODE_GS_PATH, 'utf8');
+
+/**
+ * In-memory mock of a Google Sheet Range.
+ */
+class MockRange {
+  constructor(sheet, startRow, startCol, numRows, numCols) {
+    this.sheet = sheet;
+    this.startRow = startRow; // 1-based
+    this.startCol = startCol; // 1-based
+    this.numRows = numRows;
+    this.numCols = numCols;
+    this.numberFormat = null;
+  }
+
+  setNumberFormat(fmt) {
+    this.numberFormat = fmt;
+    return this;
+  }
+
+  getValues() {
+    const out = [];
+    for (let r = 0; r < this.numRows; r++) {
+      const rowIdx = this.startRow - 1 + r;
+      const srcRow = this.sheet.rows[rowIdx] || [];
+      const row = [];
+      for (let c = 0; c < this.numCols; c++) {
+        const colIdx = this.startCol - 1 + c;
+        row.push(srcRow[colIdx] !== undefined ? srcRow[colIdx] : '');
+      }
+      out.push(row);
+    }
+    return out;
+  }
+
+  getDisplayValues() {
+    const out = [];
+    for (let r = 0; r < this.numRows; r++) {
+      const rowIdx = this.startRow - 1 + r;
+      const srcRow = this.sheet.rows[rowIdx] || [];
+      const dispOverrideRow = this.sheet.displayOverrides[rowIdx] || [];
+      const row = [];
+      for (let c = 0; c < this.numCols; c++) {
+        const colIdx = this.startCol - 1 + c;
+        if (dispOverrideRow[colIdx] !== undefined) {
+          row.push(dispOverrideRow[colIdx]);
+        } else {
+          const val = srcRow[colIdx];
+          // Simulate raw String(val) when no custom display format is set
+          row.push(val === undefined || val === null ? '' : String(val));
+        }
+      }
+      out.push(row);
+    }
+    return out;
+  }
+
+  setValues(values) {
+    for (let r = 0; r < values.length; r++) {
+      const rowIdx = this.startRow - 1 + r;
+      while (this.sheet.rows.length <= rowIdx) {
+        this.sheet.rows.push([]);
+      }
+      for (let c = 0; c < values[r].length; c++) {
+        const colIdx = this.startCol - 1 + c;
+        while (this.sheet.rows[rowIdx].length <= colIdx) {
+          this.sheet.rows[rowIdx].push('');
+        }
+        this.sheet.rows[rowIdx][colIdx] = values[r][c];
+      }
+    }
+    return this;
+  }
+}
+
+/**
+ * In-memory mock of a Google Sheet.
+ */
+class MockSheet {
+  constructor(name, initialRows = [], displayOverrides = []) {
+    this.name = name;
+    this.rows = initialRows.map((row) => [...row]);
+    this.displayOverrides = displayOverrides.map((row) => (row ? [...row] : []));
+    this.frozenRows = 0;
+  }
+
+  getName() {
+    return this.name;
+  }
+
+  setFrozenRows(n) {
+    this.frozenRows = n;
+  }
+
+  getFrozenRows() {
+    return this.frozenRows;
+  }
+
+  getLastRow() {
+    return this.rows.length;
+  }
+
+  getLastColumn() {
+    let max = 0;
+    for (const row of this.rows) {
+      if (row.length > max) {
+        max = row.length;
+      }
+    }
+    return max;
+  }
+
+  getRange(row, col, numRows = 1, numCols = 1) {
+    return new MockRange(this, row, col, numRows, numCols);
+  }
+
+  getDataRange() {
+    const rows = Math.max(this.getLastRow(), 1);
+    const cols = Math.max(this.getLastColumn(), 1);
+    return new MockRange(this, 1, 1, rows, cols);
+  }
+
+  deleteRow(rowNumber) {
+    if (rowNumber >= 1 && rowNumber <= this.rows.length) {
+      this.rows.splice(rowNumber - 1, 1);
+      if (this.displayOverrides.length >= rowNumber) {
+        this.displayOverrides.splice(rowNumber - 1, 1);
+      }
+    }
+  }
+}
+
+/**
+ * In-memory mock of a Google Spreadsheet.
+ */
+class MockSpreadsheet {
+  constructor(id = 'active-db') {
+    this.id = id;
+    this.sheets = new Map();
+  }
+
+  getSheetByName(name) {
+    return this.sheets.get(name) || null;
+  }
+
+  insertSheet(name) {
+    const sheet = new MockSheet(name);
+    this.sheets.set(name, sheet);
+    return sheet;
+  }
+
+  addMockSheet(sheet) {
+    this.sheets.set(sheet.getName(), sheet);
+    return sheet;
+  }
+}
+
+/**
+ * Creates a sandboxed GAS VM environment with controllable mocks.
+ */
+function createGasHarness(initialProps = {}) {
+  const activeSs = new MockSpreadsheet('cine-log-db-mock');
+  const externalSpreadsheets = new Map();
+  const scriptProps = new Map(Object.entries(initialProps));
+  let uuidCounter = 0;
+  let lockAcquireCount = 0;
+  let lockReleaseCount = 0;
+  let lockHeld = false;
+
+  const lockMock = {
+    waitLock() {
+      assert.equal(lockHeld, false, 'Lock should not already be held');
+      lockHeld = true;
+      lockAcquireCount += 1;
+    },
+    releaseLock() {
+      assert.equal(lockHeld, true, 'Lock should be held when releasing');
+      lockHeld = false;
+      lockReleaseCount += 1;
+    }
+  };
+
+  const sandbox = {
+    SpreadsheetApp: {
+      getActiveSpreadsheet() {
+        return activeSs;
+      },
+      openById(id) {
+        return externalSpreadsheets.get(id) || null;
+      }
+    },
+    PropertiesService: {
+      getScriptProperties() {
+        return {
+          getProperty(key) {
+            return scriptProps.has(key) ? scriptProps.get(key) : null;
+          },
+          setProperty(key, val) {
+            scriptProps.set(key, String(val));
+          }
+        };
+      }
+    },
+    LockService: {
+      getScriptLock() {
+        return lockMock;
+      }
+    },
+    ContentService: {
+      MimeType: {
+        JSON: 'application/json'
+      },
+      createTextOutput(text) {
+        return {
+          _text: text,
+          _mimeType: 'text/plain',
+          setMimeType(mime) {
+            this._mimeType = mime;
+            return this;
+          },
+          getContent() {
+            return this._text;
+          },
+          getMimeType() {
+            return this._mimeType;
+          }
+        };
+      }
+    },
+    Utilities: {
+      getUuid() {
+        uuidCounter += 1;
+        return `00000000-0000-4000-8000-${String(uuidCounter).padStart(12, '0')}`;
+      },
+      formatDate(date, timeZone, format) {
+        if (format === 'yyyy-MM-dd') {
+          const parts = new Intl.DateTimeFormat('en-CA', {
+            timeZone,
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit'
+          }).formatToParts(date);
+          const year = parts.find((p) => p.type === 'year').value;
+          const month = parts.find((p) => p.type === 'month').value;
+          const day = parts.find((p) => p.type === 'day').value;
+          return `${year}-${month}-${day}`;
+        }
+        throw new Error(`Unsupported format in mock: ${format}`);
+      }
+    }
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(CODE_GS_SOURCE, sandbox, { filename: 'Code.gs' });
+
+  function postJson(bodyObj) {
+    const res = sandbox.doPost({
+      postData: {
+        contents: JSON.stringify(bodyObj),
+        type: 'text/plain'
+      }
+    });
+    assert.equal(res.getMimeType(), 'application/json');
+    return JSON.parse(res.getContent());
+  }
+
+  return {
+    sandbox,
+    activeSs,
+    externalSpreadsheets,
+    scriptProps,
+    postJson,
+    getLockStats() {
+      return { lockAcquireCount, lockReleaseCount, lockHeld };
+    }
+  };
+}
+
+test('doGet returns minimal health response without leaking data', () => {
+  const { sandbox } = createGasHarness({ API_PASSCODE: 'test-pass' });
+  const res = sandbox.doGet({});
+  assert.equal(res.getMimeType(), 'application/json');
+  const data = JSON.parse(res.getContent());
+  assert.deepEqual(data, {
+    ok: true,
+    app: 'cine-log',
+    message: 'Use POST with passcode'
+  });
+});
+
+test('doPost rejects missing, invalid, or unconfigured passcodes', () => {
+  const unconfigured = createGasHarness({});
+  const resNoProp = unconfigured.postJson({ passcode: 'any', action: 'ping' });
+  assert.equal(resNoProp.ok, false);
+  assert.equal(resNoProp.error, 'UNAUTHORIZED');
+
+  const harness = createGasHarness({ API_PASSCODE: 'correct-horse-battery' });
+
+  const resWrong = harness.postJson({ passcode: 'wrong', action: 'ping' });
+  assert.equal(resWrong.ok, false);
+  assert.equal(resWrong.error, 'UNAUTHORIZED');
+
+  const resEmpty = harness.postJson({ action: 'ping' });
+  assert.equal(resEmpty.ok, false);
+  assert.equal(resEmpty.error, 'UNAUTHORIZED');
+
+  const rawBadJson = harness.sandbox.doPost({
+    postData: { contents: '{not-json' }
+  });
+  assert.equal(JSON.parse(rawBadJson.getContent()).error, 'INVALID_JSON');
+});
+
+test('initSheets creates all 4 sheets with exact headers, frozen row 1, and idempotency', () => {
+  const { sandbox, activeSs } = createGasHarness({ API_PASSCODE: 'secret-pass' });
+
+  const firstRun = JSON.parse(JSON.stringify(sandbox.initSheets()));
+  assert.equal(firstRun.ok, true);
+  assert.deepEqual(firstRun.created, [
+    'movies',
+    'watchlist',
+    'ai_dismissed',
+    'settings_cache'
+  ]);
+
+  const moviesSheet = activeSs.getSheetByName('movies');
+  const watchlistSheet = activeSs.getSheetByName('watchlist');
+  const dismissedSheet = activeSs.getSheetByName('ai_dismissed');
+  const cacheSheet = activeSs.getSheetByName('settings_cache');
+
+  assert.equal(moviesSheet.getFrozenRows(), 1);
+  assert.equal(moviesSheet.rows[0].length, 25);
+  assert.equal(moviesSheet.rows[0][0], 'id');
+  assert.equal(moviesSheet.rows[0][24], 'updated_at');
+
+  assert.equal(watchlistSheet.rows[0].length, 19);
+  assert.equal(dismissedSheet.rows[0].length, 5);
+  assert.equal(cacheSheet.rows[0].length, 3);
+
+  const secondRun = JSON.parse(JSON.stringify(sandbox.initSheets()));
+  assert.deepEqual(secondRun.created, []);
+  assert.deepEqual(secondRun.verified, [
+    'movies',
+    'watchlist',
+    'ai_dismissed',
+    'settings_cache'
+  ]);
+});
+
+test('ping reports sheet status and Script Properties config defaults', () => {
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    TMDB_API_KEY: 'dummy-tmdb-flag-check'
+  });
+
+  const beforeInit = harness.postJson({ passcode: 'secret-pass', action: 'ping' });
+  assert.equal(beforeInit.ok, true);
+  assert.deepEqual(beforeInit.sheets.movies, { exists: false, count: 0 });
+  assert.deepEqual(beforeInit.config, {
+    hasTmdbKey: true,
+    hasGeminiKey: false,
+    fastModel: 'gemini-4-hydrogen',
+    deepModel: 'gemini-4-hydrogen',
+    hasSvgFolder: false
+  });
+
+  harness.sandbox.initSheets();
+  const afterInit = harness.postJson({ passcode: 'secret-pass', action: 'ping' });
+  assert.deepEqual(afterInit.sheets.movies, { exists: true, count: 0 });
+  assert.deepEqual(afterInit.sheets.watchlist, { exists: true, count: 0 });
+});
+
+test('CRUD operations use UUID lookup with LockService, string dates, and incremental since sync', async () => {
+  const harness = createGasHarness({ API_PASSCODE: 'secret-pass' });
+
+  // Create movie 1
+  const c1 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      title: 'PERFECT DAYS',
+      director: 'ヴィム・ヴェンダース',
+      watched_date: '2024/1/8',
+      release_date: '2023-12-22',
+      rating: '5',
+      one_liner: '木漏れ日の反復と静かな肯定。',
+      watch_method: '映画館'
+    }
+  });
+  assert.equal(c1.ok, true);
+  assert.equal(c1.movie.id, '00000000-0000-4000-8000-000000000001');
+  assert.equal(c1.movie.watched_date, '2024-01-08');
+  assert.equal(c1.movie.status, 'logged');
+  assert.equal(c1.movie.source, 'manual');
+
+  const checkpointIso = new Date(Date.parse(c1.movie.updated_at) + 10).toISOString();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Create movie 2 after checkpoint
+  const c2 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      title: '落下の解剖学',
+      watched_date: '2024-02-25',
+      rating: '4.5'
+    }
+  });
+  assert.equal(c2.ok, true);
+  assert.equal(c2.movie.id, '00000000-0000-4000-8000-000000000002');
+
+  // Incremental list_all with since
+  const incremental = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'list_all',
+    payload: { since: checkpointIso }
+  });
+  assert.equal(incremental.ok, true);
+  assert.equal(incremental.movies.length, 1);
+  assert.equal(incremental.movies[0].title, '落下の解剖学');
+
+  // Delete movie 1 (shifts movie 2's row number!) then update movie 2 by UUID
+  const delRes = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'delete_movie',
+    payload: { id: c1.movie.id }
+  });
+  assert.equal(delRes.deleted, true);
+
+  const updRes = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      id: c2.movie.id,
+      memo: '法廷劇の緊張感が持続する。'
+    }
+  });
+  assert.equal(updRes.ok, true);
+  assert.equal(updRes.movie.title, '落下の解剖学');
+  assert.equal(updRes.movie.memo, '法廷劇の緊張感が持続する。');
+  assert.equal(updRes.movie.created_at, c2.movie.created_at);
+
+  const all = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  assert.equal(all.movies.length, 1);
+  assert.equal(all.movies[0].id, c2.movie.id);
+
+  const lockStats = harness.getLockStats();
+  assert.equal(lockStats.lockHeld, false);
+  assert.equal(lockStats.lockAcquireCount, 4);
+  assert.equal(lockStats.lockReleaseCount, 4);
+});
+
+test('move_watchlist_to_movie atomically creates movie and deletes watchlist entry', () => {
+  const harness = createGasHarness({ API_PASSCODE: 'secret-pass' });
+
+  const added = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_watchlist',
+    payload: {
+      title: 'デューン 砂の惑星 PART2',
+      original_title: 'Dune: Part Two',
+      director: 'ドゥニ・ヴィルヌーヴ',
+      cast: 'ティモシー・シャラメ',
+      release_date: '2024/03/15',
+      priority: '高',
+      planned_format: '映画館',
+      mood_tags: '圧倒的没入'
+    }
+  });
+  assert.equal(added.ok, true);
+  assert.equal(added.item.priority, 'high');
+
+  const beforeLocks = harness.getLockStats().lockAcquireCount;
+  const moved = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'move_watchlist_to_movie',
+    payload: {
+      watchlist_id: added.item.id,
+      watched_date: '2024-03-16',
+      rating: '5',
+      one_liner: '砂虫ライドの音響体験だけで劇場に行く価値がある。',
+      venue_or_service: 'グランドシネマサンシャイン池袋',
+      format_tags: 'IMAX'
+    }
+  });
+
+  assert.equal(moved.ok, true);
+  assert.equal(moved.deleted_watchlist_id, added.item.id);
+  assert.equal(moved.movie.title, 'デューン 砂の惑星 PART2');
+  assert.equal(moved.movie.original_title, 'Dune: Part Two');
+  assert.equal(moved.movie.watch_method, '映画館');
+  assert.equal(moved.movie.format_tags, 'IMAX');
+  assert.equal(moved.movie.mood_tags, '圧倒的没入');
+  // Single atomic lock acquisition for move_watchlist_to_movie
+  assert.equal(harness.getLockStats().lockAcquireCount, beforeLocks + 1);
+
+  const listAfter = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  assert.equal(listAfter.watchlist.length, 0);
+  assert.equal(listAfter.movies.length, 1);
+});
+
+test('migrateFromLegacySheet handles row-3 headers, IMAX, unknown dates, Date objects (Asia/Tokyo & DisplayValues), priorities, and idempotency', () => {
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    LEGACY_SHEET_ID: 'legacy-sheet-mock-id'
+  });
+
+  const legacySs = new MockSpreadsheet('legacy-sheet-mock-id');
+
+  // Sheet1: Row 1 title/notes, Row 2 blank, Row 3 headers!
+  // Includes both string dates AND actual Date objects (crossing UTC/JST midnight boundary).
+  const jstWatchedDateObj = new Date('2024-03-04T15:00:00.000Z'); // 2024-03-05 00:00:00 JST
+  const jstReleaseDateWithDisplay = new Date('1998-11-13T15:00:00.000Z'); // 1998/11/14 in DisplayValues
+  const jstReleaseDateRawOnly = new Date('2001-07-19T15:00:00.000Z'); // 2001-07-20 00:00:00 JST (no custom display override)
+  const jstUnknown1900DateObj = new Date('1899-12-31T15:00:00.000Z'); // 1900-01-01 00:00:00 JST
+  const updatedDateObj = new Date('2025-05-10T12:30:00.000Z');
+
+  const sheet1Rows = [
+    ['映画鑑賞ログ（旧シート）', '※1行目はメモ欄'],
+    [],
+    ['視聴日付', 'タイトル', '公開日', '監督', '主演', 'ジャンル', '上映時間', '鑑賞形式', '評価', '所感', 'id', 'updated_at'],
+    // Row 4: String date + IMAX + slash release_date
+    ['2024/2/3', 'オッペンハイマー', '2024/03/29', 'クリストファー・ノーラン', 'キリアン・マーフィー', 'ドラマ, 歴史', 180, 'IMAX', 5, '70mm IMAX の圧倒的密度。\n音の遅れが恐怖を刻む。', 'leg-mov-1', '2024-04-01T10:00:00.000Z'],
+    // Row 5: 1900/1/1 string unknown date + 配信 + year-only release_date
+    ['1900/1/1', 'アフターサン', '2023', 'シャーロット・ウェルズ', 'ポール・メスカル', 'ドラマ', 101, '配信', 4.5, 'ビデオカメラの記憶。', 'leg-mov-2', '2024-05-01T09:00:00.000Z'],
+    // Row 6: Blank watched_date + 公開未定
+    ['', '名もなき試写作品', '公開未定', '山田太郎', '佐藤花子', 'ミステリー', '', '映画館', 4, '試写にて鑑賞。', 'leg-mov-3', '2024-06-01T09:00:00.000Z'],
+    // Row 7: Date objects in 視聴日付, 公開日 (with DisplayValues '1998/11/14'), and updated_at
+    [jstWatchedDateObj, 'スモーク', jstReleaseDateWithDisplay, 'ウェイン・ワン', 'ハーヴェイ・カイテル', 'ドラマ', 112, '映画館', 5, '毎日同じ角で写真を撮る物語。', 'leg-mov-4', updatedDateObj],
+    // Row 8: Date objects WITHOUT custom display override (must use Asia/Tokyo, never GMT+...) + 1900-01-01 Date object
+    [jstUnknown1900DateObj, '千と千尋の神隠し', jstReleaseDateRawOnly, '宮崎駿', '柊瑠美', 'アニメ', 125, '配信', 5, '子供の頃に観た記憶。', 'leg-mov-5', '2024-07-01T00:00:00.000Z'],
+    // Row 9: Completely empty trailing row (should be ignored)
+    ['', '', '', '', '', '', '', '', '', '', '', '']
+  ];
+
+  const sheet1DisplayOverrides = [];
+  // Provide formatted cell display value '1998/11/14' on Row 7 (index 6), col 2 (`公開日`)
+  sheet1DisplayOverrides[6] = [undefined, undefined, '1998/11/14'];
+
+  legacySs.addMockSheet(new MockSheet('Sheet1', sheet1Rows, sheet1DisplayOverrides));
+
+  // Watchlist: Row 1 headers directly! Includes Date objects on 追加日 & 公開日 + Japanese priorities.
+  const jstAddedDateObj = new Date('2025-01-14T15:00:00.000Z'); // 2025-01-15 00:00:00 JST
+  const jstWatchReleaseDateObj = new Date('2025-06-05T15:00:00.000Z'); // 2025-06-06 00:00:00 JST
+
+  const watchlistRows = [
+    ['追加日', 'タイトル', '公開日', '監督', '主演', 'ジャンル', '上映時間', '鑑賞予定形式', '優先度', 'メモ', 'id', 'updated_at'],
+    ['2025/1/5', 'ブルータリスト', '2025/02/21', 'ブラディ・コーベット', 'エイドリアン・ブロディ', 'ドラマ', 215, '映画館', '高', 'インターミッションあり大作', 'leg-wl-1', '2025-01-05T12:00:00.000Z'],
+    [jstAddedDateObj, 'サブスタンス', jstWatchReleaseDateObj, 'コラリー・ファルジャ', 'デミ・ムーア', 'ホラー', 141, '配信', '中', 'カンヌ脚本賞', 'leg-wl-2', '2025-01-15T12:00:00.000Z'],
+    ['', '旧作レトロスペクティブ', '公開未定', '小津安二郎', '原節子', 'ドラマ', 136, '', '低', '', 'leg-wl-3', '2025-01-20T12:00:00.000Z']
+  ];
+
+  legacySs.addMockSheet(new MockSheet('Watchlist', watchlistRows));
+  harness.externalSpreadsheets.set('legacy-sheet-mock-id', legacySs);
+
+  // 1st migration run
+  const res1 = JSON.parse(JSON.stringify(harness.sandbox.migrateFromLegacySheet()));
+  assert.deepEqual(res1, {
+    ok: true,
+    migratedMovies: 5,
+    skippedMovies: 0,
+    migratedWatchlist: 3,
+    skippedWatchlist: 0
+  });
+
+  const all = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  assert.equal(all.movies.length, 5);
+  assert.equal(all.watchlist.length, 3);
+
+  // Check Row 4 (IMAX + string date normalization + memo vs one_liner)
+  const m1 = all.movies.find((m) => m.id === 'leg-mov-1');
+  assert.equal(m1.status, 'logged');
+  assert.equal(m1.source, 'migrated');
+  assert.equal(m1.watched_date, '2024-02-03');
+  assert.equal(m1.release_date, '2024/03/29');
+  assert.equal(m1.watch_method, '映画館');
+  assert.equal(m1.format_tags, 'IMAX');
+  assert.equal(m1.cast, 'キリアン・マーフィー');
+  assert.equal(m1.one_liner, '');
+  assert.match(m1.memo, /70mm IMAX/);
+  assert.equal(m1.updated_at, '2024-04-01T10:00:00.000Z');
+
+  // Check Row 5 (1900/1/1 -> 1900-01-01 + year-only release_date)
+  const m2 = all.movies.find((m) => m.id === 'leg-mov-2');
+  assert.equal(m2.watched_date, '1900-01-01');
+  assert.equal(m2.release_date, '2023');
+  assert.equal(m2.watch_method, '配信');
+  assert.equal(m2.format_tags, '');
+
+  // Check Row 6 (empty watched_date + 公開未定)
+  const m3 = all.movies.find((m) => m.id === 'leg-mov-3');
+  assert.equal(m3.watched_date, '');
+  assert.equal(m3.release_date, '公開未定');
+
+  // Check Row 7 (Date objects with DisplayValues override on 公開日 & JST watched_date)
+  const m4 = all.movies.find((m) => m.id === 'leg-mov-4');
+  assert.equal(m4.watched_date, '2024-03-05');
+  assert.equal(m4.release_date, '1998/11/14');
+  assert.equal(m4.updated_at, '2025-05-10T12:30:00.000Z');
+  assert.ok(!m4.watched_date.includes('GMT'));
+  assert.ok(!m4.release_date.includes('GMT'));
+
+  // Check Row 8 (Date objects WITHOUT DisplayValues override -> Asia/Tokyo YYYY-MM-DD, never GMT)
+  const m5 = all.movies.find((m) => m.id === 'leg-mov-5');
+  assert.equal(m5.watched_date, '1900-01-01');
+  assert.equal(m5.release_date, '2001-07-20');
+  assert.ok(!m5.release_date.includes('GMT'));
+
+  // Check Watchlist items (priorities & Date objects)
+  const w1 = all.watchlist.find((w) => w.id === 'leg-wl-1');
+  assert.equal(w1.added_date, '2025-01-05');
+  assert.equal(w1.priority, 'high');
+  assert.equal(w1.planned_format, '映画館');
+
+  const w2 = all.watchlist.find((w) => w.id === 'leg-wl-2');
+  assert.equal(w2.added_date, '2025-01-15');
+  assert.equal(w2.release_date, '2025-06-06');
+  assert.equal(w2.priority, 'medium');
+  assert.ok(!w2.added_date.includes('GMT'));
+  assert.ok(!w2.release_date.includes('GMT'));
+
+  const w3 = all.watchlist.find((w) => w.id === 'leg-wl-3');
+  assert.equal(w3.added_date, '');
+  assert.equal(w3.priority, 'low');
+
+  // 2nd migration run: idempotent (all existing UUIDs skipped)
+  const res2 = JSON.parse(JSON.stringify(harness.sandbox.migrateFromLegacySheet()));
+  assert.deepEqual(res2, {
+    ok: true,
+    migratedMovies: 0,
+    skippedMovies: 5,
+    migratedWatchlist: 0,
+    skippedWatchlist: 3
+  });
+
+  const allAfterReRun = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  assert.equal(allAfterReRun.movies.length, 5);
+  assert.equal(allAfterReRun.watchlist.length, 3);
+});
