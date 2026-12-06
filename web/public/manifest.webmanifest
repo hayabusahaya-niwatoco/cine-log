@@ -1,0 +1,20 @@
+{
+  "name": "CINE LOG",
+  "short_name": "CINE LOG",
+  "description": "映画の余韻と言葉を静かに記録するパーソナル鑑賞ログ",
+  "lang": "ja",
+  "start_url": "/cine-log/",
+  "scope": "/cine-log/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#FFFFFF",
+  "theme_color": "#FFFFFF",
+  "icons": [
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
