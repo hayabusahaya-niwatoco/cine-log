@@ -1,11 +1,68 @@
 import type {
   Movie,
+  StreamingJpInfo,
   TmdbMovieDetail,
   TmdbSearchCandidate,
+  TonightPickRecommendation,
   WatchlistItem
 } from '../types/models';
+import { parseStreamingJpJson } from '../types/models';
 
 export const DEMO_MOVIES_SEED: Movie[] = [
+  {
+    id: 'demo-inbox-001',
+    status: 'inbox',
+    source: 'gmail',
+    gmail_message_id: 'demo-gmail-msg-1001',
+    title: '教皇選挙',
+    original_title: 'Conclave',
+    tmdb_id: '974576',
+    poster_url: '',
+    svg_poster_file_id: '',
+    release_date: '2025-03-20',
+    director: 'エドワード・ベルガー',
+    cast: 'レイフ・ファインズ、スタンリー・トゥッチ、ジョン・リスゴー',
+    genres: 'スリラー,ドラマ',
+    runtime_min: '120',
+    watched_date: '2026-12-05',
+    rating: '',
+    one_liner: '',
+    memo: '',
+    watch_method: '映画館',
+    venue_or_service: 'TOHOシネマズ日比谷',
+    format_tags: '字幕',
+    mood_tags: '',
+    year_best_rank: '',
+    created_at: '2026-12-05T11:20:00.000Z',
+    updated_at: '2026-12-05T11:20:00.000Z'
+  },
+  {
+    id: 'demo-inbox-002',
+    status: 'inbox',
+    source: 'gmail',
+    gmail_message_id: 'demo-gmail-msg-1002',
+    title: 'サブスタンス',
+    original_title: 'The Substance',
+    tmdb_id: '933260',
+    poster_url: '',
+    svg_poster_file_id: '',
+    release_date: '2025-05-16',
+    director: 'コラリー・ファルジャ',
+    cast: 'デミ・ムーア、マーガレット・クアリー',
+    genres: 'ホラー,SF',
+    runtime_min: '141',
+    watched_date: '2026-12-02',
+    rating: '',
+    one_liner: '',
+    memo: '',
+    watch_method: '映画館',
+    venue_or_service: 'グランドシネマサンシャイン池袋',
+    format_tags: 'IMAX,字幕',
+    mood_tags: '',
+    year_best_rank: '',
+    created_at: '2026-12-02T13:05:00.000Z',
+    updated_at: '2026-12-02T13:05:00.000Z'
+  },
   {
     id: 'demo-mov-001',
     status: 'logged',
@@ -283,10 +340,22 @@ export const DEMO_WATCHLIST_SEED: WatchlistItem[] = [
     priority: 'medium',
     planned_format: '配信',
     note: '106分と観やすい尺なので、金曜の夜に自宅でじっくり観る予定。',
-    streaming_jp_json: '',
-    streaming_checked_at: '',
+    streaming_jp_json: JSON.stringify({
+      checked_at: '2026-12-04T12:30:00.000Z',
+      flatrate: ['Prime Video', 'U-NEXT'],
+      rent: ['Apple TV'],
+      buy: ['Apple TV'],
+      note: 'Prime Video・U-NEXTで見放題配信中。',
+      sources: [
+        {
+          title: 'TMDb Watch Providers (JP)',
+          url: 'https://www.themoviedb.org/movie/666277/watch?locale=JP'
+        }
+      ]
+    }),
+    streaming_checked_at: '2026-12-04T12:30:00.000Z',
     created_at: '2026-10-05T14:15:00.000Z',
-    updated_at: '2026-10-05T14:15:00.000Z'
+    updated_at: '2026-12-04T12:30:00.000Z'
   },
   {
     id: 'demo-wl-004',
@@ -304,10 +373,22 @@ export const DEMO_WATCHLIST_SEED: WatchlistItem[] = [
     priority: 'medium',
     planned_format: '配信',
     note: 'ヘッドホン環境を整えてジョニー・バーンの音響設計に集中して観たい作品。',
-    streaming_jp_json: '',
-    streaming_checked_at: '',
+    streaming_jp_json: JSON.stringify({
+      checked_at: '2026-12-05T09:15:00.000Z',
+      flatrate: ['Netflix'],
+      rent: ['Prime Video', 'Apple TV'],
+      buy: ['Prime Video'],
+      note: 'Netflixで見放題配信中。Prime Videoでレンタル可。',
+      sources: [
+        {
+          title: 'TMDb Watch Providers (JP)',
+          url: 'https://www.themoviedb.org/movie/467244/watch?locale=JP'
+        }
+      ]
+    }),
+    streaming_checked_at: '2026-12-05T09:15:00.000Z',
     created_at: '2026-09-19T09:45:00.000Z',
-    updated_at: '2026-09-19T09:45:00.000Z'
+    updated_at: '2026-12-05T09:15:00.000Z'
   },
   {
     id: 'demo-wl-005',
@@ -321,14 +402,26 @@ export const DEMO_WATCHLIST_SEED: WatchlistItem[] = [
     cast: 'アルマ・ポウスティ、ユッシ・ヴァタネン',
     genres: 'コメディ,ドラマ,ロマンス',
     runtime_min: '81',
-    mood_tags: 'オフビート,北欧',
+    mood_tags: 'オフビート,北欧,静かな夜',
     priority: 'low',
     planned_format: '配信待ち',
     note: '冬の寒い日にホットコーヒーを淹れて観たい81分。',
-    streaming_jp_json: '',
-    streaming_checked_at: '',
+    streaming_jp_json: JSON.stringify({
+      checked_at: '2026-12-03T14:00:00.000Z',
+      flatrate: ['U-NEXT'],
+      rent: ['Prime Video', 'Apple TV'],
+      buy: [],
+      note: 'U-NEXTで見放題配信中。81分でサクッと観られる1本。',
+      sources: [
+        {
+          title: 'TMDb Watch Providers (JP)',
+          url: 'https://www.themoviedb.org/movie/986280/watch?locale=JP'
+        }
+      ]
+    }),
+    streaming_checked_at: '2026-12-03T14:00:00.000Z',
     created_at: '2026-07-02T11:20:00.000Z',
-    updated_at: '2026-07-02T11:20:00.000Z'
+    updated_at: '2026-12-03T14:00:00.000Z'
   }
 ];
 
@@ -543,4 +636,191 @@ function hashString(input: string): number {
     hash |= 0;
   }
   return hash;
+}
+
+/**
+ * Additional mock Gmail theater ticket candidates returned when clicking `Gmail取込` in Demo Mode.
+ * Deduplicated by `gmail_message_id` just like the real GAS backend.
+ */
+export function buildDemoGmailImportCandidates(nowIso: string): Movie[] {
+  return [
+    {
+      id: 'demo-inbox-003',
+      status: 'inbox',
+      source: 'gmail',
+      gmail_message_id: 'demo-gmail-msg-1003',
+      title: '名もなき者／A COMPLETE UNKNOWN',
+      original_title: 'A Complete Unknown',
+      tmdb_id: '661539',
+      poster_url: '',
+      svg_poster_file_id: '',
+      release_date: '2025-02-28',
+      director: 'ジェームズ・マンゴールド',
+      cast: 'ティモシー・シャラメ、エドワード・ノートン',
+      genres: '音楽,ドラマ',
+      runtime_min: '141',
+      watched_date: '2026-12-06',
+      rating: '',
+      one_liner: '',
+      memo: '',
+      watch_method: '映画館',
+      venue_or_service: '109シネマズプレミアム新宿',
+      format_tags: 'Dolby Atmos,字幕',
+      mood_tags: '',
+      year_best_rank: '',
+      created_at: nowIso,
+      updated_at: nowIso
+    }
+  ];
+}
+
+/**
+ * Generates realistic Japanese streaming availability results for Demo Mode `check_streaming`.
+ */
+export function buildDemoStreamingInfo(
+  target: { title?: string; tmdb_id?: string },
+  nowIso: string
+): StreamingJpInfo {
+  const title = (target.title ?? '').trim();
+  const tmdbId = (target.tmdb_id ?? '').trim();
+  const tmdbWatchUrl = tmdbId
+    ? `https://www.themoviedb.org/movie/${encodeURIComponent(tmdbId)}/watch?locale=JP`
+    : 'https://www.themoviedb.org/';
+
+  if (title.includes('ブルータリスト')) {
+    return {
+      checked_at: nowIso,
+      flatrate: [],
+      rent: ['Prime Video', 'Apple TV', 'U-NEXT'],
+      buy: ['Prime Video', 'Apple TV'],
+      note: '見放題は未開始。Prime Video・Apple TV・U-NEXTでデジタルレンタル配信中。',
+      sources: [
+        { title: 'TMDb Watch Providers (JP)', url: tmdbWatchUrl },
+        { title: 'JustWatch JP', url: 'https://www.justwatch.com/jp' }
+      ]
+    };
+  }
+
+  if (title.includes('アノーラ')) {
+    return {
+      checked_at: nowIso,
+      flatrate: ['Prime Video'],
+      rent: ['Apple TV', 'U-NEXT'],
+      buy: ['Prime Video', 'Apple TV'],
+      note: 'Prime Videoで見放題配信中。Apple TV・U-NEXTでもレンタル可。',
+      sources: [
+        { title: 'TMDb Watch Providers (JP)', url: tmdbWatchUrl },
+        { title: 'JustWatch JP', url: 'https://www.justwatch.com/jp' }
+      ]
+    };
+  }
+
+  const hash = Math.abs(hashString(title || tmdbId || 'demo'));
+  const presets: Array<{ flatrate: string[]; rent: string[]; note: string }> = [
+    {
+      flatrate: ['Prime Video', 'U-NEXT'],
+      rent: ['Apple TV'],
+      note: 'Prime Video・U-NEXTで見放題配信中。'
+    },
+    {
+      flatrate: ['Netflix'],
+      rent: ['Prime Video', 'Apple TV'],
+      note: 'Netflixで見放題配信中。Prime Videoでレンタル可。'
+    },
+    {
+      flatrate: ['Disney+'],
+      rent: ['Prime Video'],
+      note: 'Disney+で見放題配信中。'
+    }
+  ];
+  const chosen = presets[hash % presets.length];
+
+  return {
+    checked_at: nowIso,
+    flatrate: chosen.flatrate,
+    rent: chosen.rent,
+    buy: ['Apple TV'],
+    note: chosen.note,
+    sources: [{ title: 'TMDb Watch Providers (JP)', url: tmdbWatchUrl }]
+  };
+}
+
+/**
+ * Picks 1 movie from the filtered Watchlist candidates in Demo Mode with an editorial reason.
+ */
+export function pickDemoTonightMovie(
+  candidates: WatchlistItem[],
+  mood?: string
+): TonightPickRecommendation {
+  const moodQuery = (mood ?? '').trim().toLowerCase();
+
+  const scored = candidates.map((item) => {
+    let score = 0;
+    const streaming = parseStreamingJpJson(item.streaming_jp_json);
+    const flatrate = streaming?.flatrate ?? [];
+    const runtime = Number.parseInt(item.runtime_min, 10);
+
+    if (flatrate.length > 0) score += 4;
+    if (item.priority === 'high') score += 3;
+    else if (item.priority === 'medium') score += 2;
+    else if (item.priority === 'low') score += 1;
+
+    if (!Number.isNaN(runtime) && runtime > 0 && runtime <= 115) {
+      score += 2;
+    }
+
+    if (moodQuery) {
+      const hay = `${item.title} ${item.mood_tags} ${item.genres} ${item.note}`.toLowerCase();
+      const tokens = moodQuery.split(/[\s、,・]+/).filter(Boolean);
+      for (const tok of tokens) {
+        if (hay.includes(tok)) {
+          score += 5;
+        }
+      }
+    }
+
+    return { item, score, flatrate, runtime };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  const best = scored[0];
+  const { item, flatrate, runtime } = best;
+
+  const tags: string[] = [];
+  if (!Number.isNaN(runtime) && runtime > 0) {
+    tags.push(`${runtime}分`);
+  }
+  if (flatrate.length > 0) {
+    tags.push(`${flatrate[0]} 見放題`);
+  } else if (item.planned_format) {
+    tags.push(item.planned_format);
+  }
+  const firstMood = item.mood_tags
+    .split(/[,、]/)
+    .map((t) => t.trim())
+    .find(Boolean);
+  if (firstMood) {
+    tags.push(`#${firstMood}`);
+  }
+
+  const streamSentence =
+    flatrate.length > 0
+      ? `${flatrate.join('・')}ですぐに再生でき、`
+      : 'ストックの中でも注目度が高く、';
+  const runtimeSentence =
+    !Number.isNaN(runtime) && runtime > 0
+      ? `上映時間${runtime}分で`
+      : '';
+  const moodSentence = moodQuery
+    ? `「${mood?.trim()}」という今夜の気分にも自然と寄り添う1本です。`
+    : '夜の静かな時間にじっくり浸る1本としておすすめです。';
+
+  return {
+    watchlist_id: item.id,
+    title: item.title,
+    reason: `${streamSentence}${runtimeSentence}${moodSentence}${
+      item.note ? `（メモ: ${item.note.slice(0, 48)}${item.note.length > 48 ? '…' : ''}）` : ''
+    }`,
+    highlight_tags: tags.slice(0, 4)
+  };
 }

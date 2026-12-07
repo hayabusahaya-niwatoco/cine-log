@@ -279,11 +279,19 @@ function createGasHarness(initialProps = {}) {
           }
         };
       }
+    },
+    GmailApp: {
+      search(query, start = 0, max = 20) {
+        gmailSearchCalls.push({ query, start, max });
+        return gmailThreads.slice(start, start + max);
+      }
     }
   };
 
   let urlFetchHandler = null;
   const fetchCalls = [];
+  let gmailThreads = [];
+  const gmailSearchCalls = [];
 
   vm.createContext(sandbox);
   vm.runInContext(CODE_GS_SOURCE, sandbox, { filename: 'Code.gs' });
@@ -306,8 +314,32 @@ function createGasHarness(initialProps = {}) {
     scriptProps,
     postJson,
     fetchCalls,
+    gmailSearchCalls,
     setUrlFetchHandler(fn) {
       urlFetchHandler = fn;
+    },
+    setGmailThreads(threadSpecs) {
+      gmailThreads = threadSpecs.map((messages) => ({
+        getMessages() {
+          return messages.map((m) => ({
+            getId() {
+              return m.id;
+            },
+            getSubject() {
+              return m.subject || '';
+            },
+            getFrom() {
+              return m.from || '';
+            },
+            getDate() {
+              return m.date instanceof Date ? m.date : new Date(m.date || '2026-12-01T10:00:00.000Z');
+            },
+            getPlainBody() {
+              return m.body || '';
+            }
+          }));
+        }
+      }));
     },
     getLockStats() {
       return { lockAcquireCount, lockReleaseCount, lockHeld };
@@ -873,3 +905,425 @@ test('TMDb endpoints handle missing TMDB_API_KEY, invalid inputs, and upstream H
   assert.equal(netFailure.error, 'TMDB_NETWORK_ERROR');
   assert.ok(!netFailure.message.includes(secretKey), 'Network error must never leak TMDB_API_KEY');
 });
+
+function assertGemini4HydrogenRequestRules(fetchCall, expectedApiKey, expectedModel = 'gemini-4-hydrogen') {
+  const parsedUrl = new URL(fetchCall.url);
+  assert.equal(
+    parsedUrl.origin + parsedUrl.pathname,
+    `https://generativelanguage.googleapis.com/v1beta/models/${expectedModel}:generateContent`
+  );
+  // API key MUST NEVER appear in URL query string
+  assert.equal(parsedUrl.searchParams.get('key'), null);
+  assert.ok(!fetchCall.url.includes(expectedApiKey), 'GEMINI_API_KEY must never appear in URL');
+  assert.equal(fetchCall.params.headers['x-goog-api-key'], expectedApiKey);
+
+  const payload = JSON.parse(fetchCall.params.payload);
+  assert.deepEqual(payload.generationConfig, {
+    thinkingConfig: { thinkingLevel: 'LOW' },
+    maxOutputTokens: 2048
+  });
+  assert.equal(payload.generationConfig.temperature, undefined);
+  assert.equal(payload.generationConfig.topP, undefined);
+  assert.equal(payload.generationConfig.topK, undefined);
+  assert.equal(payload.generationConfig.thinkingConfig.thinkingBudget, undefined);
+  return payload;
+}
+
+test('sync_gmail_tickets creates inbox movies, skips non-tickets, deduplicates strictly before Gemini, and works via trigger', () => {
+  const geminiKey = 'mock-gemini-key-secret-42';
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    GEMINI_API_KEY: geminiKey
+  });
+
+  harness.setGmailThreads([
+    [
+      {
+        id: 'gmail-msg-001',
+        subject: '【TOHOシネマズ】チケット購入完了のお知らせ',
+        from: 'ticket@tohotheater.example',
+        date: new Date('2026-12-03T12:00:00.000Z'),
+        body: '作品名：教皇選挙（字幕）\n劇場：TOHOシネマズ日比谷\n上映日時：2026年12月5日 19:00\nスクリーン1 IMAX'
+      }
+    ],
+    [
+      {
+        id: 'gmail-msg-002',
+        subject: '【TOHOシネマズ】今月のおすすめ映画メルマガ',
+        from: 'news@tohotheater.example',
+        date: new Date('2026-12-04T09:00:00.000Z'),
+        body: '今月の注目新作ラインナップをお届けします。ポイントキャンペーン実施中！'
+      }
+    ]
+  ]);
+
+  harness.setUrlFetchHandler((url, params) => {
+    const req = JSON.parse(params.payload);
+    const promptText = req.contents[0].parts[0].text;
+    if (promptText.includes('教皇選挙')) {
+      return {
+        status: 200,
+        body: {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: '```json\n{"is_movie_ticket": true, "title": "教皇選挙", "watched_date": "2026-12-05", "venue_or_service": "TOHOシネマズ日比谷", "format_tags": "IMAX,字幕"}\n```'
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: '{"is_movie_ticket": false, "title": "", "watched_date": "", "venue_or_service": "", "format_tags": ""}'
+                }
+              ]
+            }
+          }
+        ]
+      }
+    };
+  });
+
+  // 1st run via doPost
+  const run1 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'sync_gmail_tickets',
+    payload: {}
+  });
+
+  assert.equal(run1.ok, true);
+  assert.equal(run1.scanned, 2);
+  assert.equal(run1.added, 1);
+  assert.equal(run1.skipped, 0);
+  assert.equal(run1.items.length, 1);
+  assert.equal(run1.items[0].status, 'inbox');
+  assert.equal(run1.items[0].source, 'gmail');
+  assert.equal(run1.items[0].watch_method, '映画館');
+  assert.equal(run1.items[0].gmail_message_id, 'gmail-msg-001');
+  assert.equal(run1.items[0].title, '教皇選挙');
+  assert.equal(run1.items[0].watched_date, '2026-12-05');
+  assert.equal(run1.items[0].venue_or_service, 'TOHOシネマズ日比谷');
+  assert.equal(run1.items[0].format_tags, 'IMAX,字幕');
+  assert.equal(run1.items[0].rating, '');
+  assert.equal(run1.items[0].one_liner, '');
+  assert.equal(run1.items[0].memo, '');
+
+  // Verify Gemini 4 Hydrogen API rules on both calls
+  assert.equal(harness.fetchCalls.length, 2);
+  for (const call of harness.fetchCalls) {
+    assertGemini4HydrogenRequestRules(call, geminiKey);
+  }
+  assert.equal(harness.gmailSearchCalls.length, 1);
+  assert.equal(harness.gmailSearchCalls[0].max, 20);
+
+  // Verify settings_cache recorded processed IDs and last sync
+  const allAfter1 = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  assert.equal(allAfter1.movies.length, 1);
+  const processedEntry = allAfter1.settings_cache.find((c) => c.key === 'gmail_processed_ids');
+  assert.ok(processedEntry);
+  assert.deepEqual(JSON.parse(processedEntry.value_json), ['gmail-msg-001', 'gmail-msg-002']);
+  const lastSyncEntry = allAfter1.settings_cache.find((c) => c.key === 'gmail_last_sync');
+  assert.ok(lastSyncEntry);
+  assert.equal(JSON.parse(lastSyncEntry.value_json).added, 1);
+
+  // 2nd run via syncGmailTicketsTrigger(): strict dedup -> ZERO additional Gemini calls & ZERO duplicate rows
+  const run2 = JSON.parse(JSON.stringify(harness.sandbox.syncGmailTicketsTrigger()));
+  assert.equal(run2.ok, true);
+  assert.equal(run2.scanned, 0);
+  assert.equal(run2.added, 0);
+  assert.equal(run2.skipped, 2);
+  assert.equal(harness.fetchCalls.length, 2, 'Already-processed Gmail messages must never invoke Gemini again');
+
+  const allAfter2 = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  assert.equal(allAfter2.movies.length, 1);
+});
+
+test('sync_gmail_tickets uses safe regex fallback when GEMINI_API_KEY is unset and respects custom GMAIL_TICKET_QUERY', () => {
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    GMAIL_TICKET_QUERY: 'from:custom-cinema.example newer_than:7d'
+  });
+
+  harness.setGmailThreads([
+    [
+      {
+        id: 'regex-msg-1',
+        subject: 'チケット予約完了のお知らせ',
+        from: 'ticket@custom-cinema.example',
+        date: new Date('2026-12-02T05:00:00.000Z'),
+        body: '作品名：名もなき者/A COMPLETE UNKNOWN（字幕版）\n劇場名：109シネマズプレミアム新宿\n上映日：2026年12月6日\nフォーマット：Dolby Atmos'
+      },
+      {
+        id: 'regex-msg-2',
+        subject: 'チケットキャンセル完了',
+        from: 'ticket@custom-cinema.example',
+        date: new Date('2026-12-02T06:00:00.000Z'),
+        body: '作品名：キャンセル対象作品\nキャンセル完了いたしました。'
+      }
+    ]
+  ]);
+
+  const res = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'sync_gmail_tickets'
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.scanned, 2);
+  assert.equal(res.added, 1);
+  assert.equal(res.items[0].title, '名もなき者/A COMPLETE UNKNOWN');
+  assert.equal(res.items[0].watched_date, '2026-12-06');
+  assert.equal(res.items[0].venue_or_service, '109シネマズプレミアム新宿');
+  assert.match(res.items[0].format_tags, /Dolby Atmos/);
+  assert.match(res.items[0].format_tags, /字幕/);
+  assert.equal(harness.gmailSearchCalls[0].query, 'from:custom-cinema.example newer_than:7d');
+  assert.equal(harness.fetchCalls.length, 0);
+});
+
+test('check_streaming combines TMDb Watch Providers (JP) and Gemini 4 Hydrogen Search Grounding, sanitizes URLs, and persists to watchlist', () => {
+  const geminiKey = 'mock-gemini-stream-key';
+  const tmdbKey = 'mock-tmdb-v3-key';
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    TMDB_API_KEY: tmdbKey,
+    GEMINI_API_KEY: geminiKey
+  });
+
+  const created = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_watchlist',
+    payload: {
+      title: 'パスト ライブス／再会',
+      original_title: 'Past Lives',
+      tmdb_id: '666277',
+      release_date: '2024-04-05',
+      runtime_min: '106'
+    }
+  });
+
+  harness.setUrlFetchHandler((url) => {
+    if (url.includes('api.themoviedb.org/3/movie/666277/watch/providers')) {
+      return {
+        status: 200,
+        body: {
+          id: 666277,
+          results: {
+            JP: {
+              link: 'https://www.themoviedb.org/movie/666277/watch?locale=JP',
+              flatrate: [
+                { provider_name: 'Amazon Prime Video' },
+                { provider_name: 'U-NEXT' }
+              ],
+              rent: [
+                { provider_name: 'Apple TV' }
+              ],
+              buy: [
+                { provider_name: 'Amazon Video' }
+              ]
+            }
+          }
+        }
+      };
+    }
+
+    if (url.includes('generativelanguage.googleapis.com')) {
+      return {
+        status: 200,
+        body: {
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: '```json\n{"flatrate": ["Prime Video", "Netflix"], "rent": ["Apple TV", "Prime Video"], "buy": ["Apple TV"], "note": "Prime Video・U-NEXT・Netflixで見放題配信中。"}\n```'
+                  }
+                ]
+              },
+              groundingMetadata: {
+                groundingChunks: [
+                  {
+                    web: {
+                      title: 'Filmarks 配信情報',
+                      uri: 'https://filmarks.com/movies/109000'
+                    }
+                  },
+                  {
+                    web: {
+                      title: 'Unsafe Script Link',
+                      uri: 'javascript:alert(1)'
+                    }
+                  },
+                  {
+                    web: {
+                      title: 'JustWatch JP',
+                      uri: 'https://www.justwatch.com/jp/movie/past-lives'
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      };
+    }
+
+    throw new Error(`Unexpected URL: ${url}`);
+  });
+
+  const res = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'check_streaming',
+    payload: { watchlist_id: created.item.id }
+  });
+
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.streaming.flatrate, ['Prime Video', 'U-NEXT', 'Netflix']);
+  assert.deepEqual(res.streaming.rent, ['Apple TV', 'Prime Video']);
+  assert.deepEqual(res.streaming.buy, ['Prime Video', 'Apple TV']);
+  assert.equal(res.streaming.note, 'Prime Video・U-NEXT・Netflixで見放題配信中。');
+  assert.equal(res.streaming.sources.length, 3);
+  assert.ok(res.streaming.sources.every((s) => /^https?:\/\//.test(s.url)));
+  assert.ok(!res.streaming.sources.some((s) => s.url.startsWith('javascript:')));
+
+  // Verify Gemini request rules + google_search tool
+  assert.equal(harness.fetchCalls.length, 2);
+  const geminiCall = harness.fetchCalls[1];
+  const geminiReq = assertGemini4HydrogenRequestRules(geminiCall, geminiKey);
+  assert.deepEqual(geminiReq.tools, [{ google_search: {} }]);
+
+  // Verify persistence in watchlist sheet
+  assert.equal(res.item.id, created.item.id);
+  assert.ok(res.item.streaming_checked_at);
+  const storedJson = JSON.parse(res.item.streaming_jp_json);
+  assert.deepEqual(storedJson.flatrate, ['Prime Video', 'U-NEXT', 'Netflix']);
+
+  const listed = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  assert.equal(listed.watchlist.length, 1);
+  assert.equal(listed.watchlist[0].streaming_checked_at, res.streaming.checked_at);
+  assert.equal(listed.watchlist[0].streaming_jp_json, res.item.streaming_jp_json);
+});
+
+test('ai_tonight_pick filters candidates, calls Gemini 4 Hydrogen, validates empty candidates, and redacts API key errors', () => {
+  const geminiKey = 'mock-gemini-tonight-secret-999';
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    GEMINI_API_KEY: geminiKey
+  });
+
+  const w1 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_watchlist',
+    payload: {
+      title: '枯れ葉',
+      runtime_min: '81',
+      mood_tags: 'オフビート,北欧',
+      priority: 'medium',
+      streaming_jp_json: JSON.stringify({
+        checked_at: '2026-12-01T00:00:00.000Z',
+        flatrate: ['U-NEXT'],
+        rent: [],
+        buy: [],
+        note: 'U-NEXTで見放題',
+        sources: []
+      })
+    }
+  });
+  harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_watchlist',
+    payload: {
+      title: 'ブルータリスト',
+      runtime_min: '215',
+      mood_tags: '建築,重厚',
+      priority: 'high'
+    }
+  });
+
+  // Empty match returns VALIDATION_ERROR without calling Gemini
+  const emptyRes = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'ai_tonight_pick',
+    payload: { max_runtime_min: 60 }
+  });
+  assert.equal(emptyRes.ok, false);
+  assert.equal(emptyRes.error, 'VALIDATION_ERROR');
+  assert.equal(harness.fetchCalls.length, 0);
+
+  harness.setUrlFetchHandler(() => ({
+    status: 200,
+    body: {
+      candidates: [
+        {
+          content: {
+            parts: [
+              {
+                text: JSON.stringify({
+                  watchlist_id: w1.item.id,
+                  title: '枯れ葉',
+                  reason: '81分とコンパクトで、U-NEXTで今すぐ再生できるため平日の夜に最適です。',
+                  highlight_tags: ['81分', 'U-NEXT見放題', 'オフビート']
+                })
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }));
+
+  const pickRes = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'ai_tonight_pick',
+    payload: {
+      streaming_only: true,
+      max_runtime_min: 90,
+      mood: '静かに軽めの1本'
+    }
+  });
+
+  assert.equal(pickRes.ok, true);
+  assert.deepEqual(pickRes.pick, {
+    watchlist_id: w1.item.id,
+    title: '枯れ葉',
+    reason: '81分とコンパクトで、U-NEXTで今すぐ再生できるため平日の夜に最適です。',
+    highlight_tags: ['81分', 'U-NEXT見放題', 'オフビート']
+  });
+
+  assert.equal(harness.fetchCalls.length, 1);
+  const reqBody = assertGemini4HydrogenRequestRules(harness.fetchCalls[0], geminiKey);
+  assert.equal(reqBody.tools, undefined);
+  // Filtered out ブルータリスト (215 min / not streaming)
+  assert.ok(reqBody.contents[0].parts[0].text.includes('枯れ葉'));
+  assert.ok(!reqBody.contents[0].parts[0].text.includes('ブルータリスト'));
+
+  // Upstream HTTP 403 must never leak GEMINI_API_KEY
+  harness.setUrlFetchHandler(() => ({
+    status: 403,
+    body: {
+      error: {
+        message: `API key rejected: ${geminiKey}`
+      }
+    }
+  }));
+  const errRes = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'ai_tonight_pick',
+    payload: { watchlist_ids: [w1.item.id] }
+  });
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.error, 'GEMINI_API_ERROR');
+  assert.ok(!errRes.message.includes(geminiKey), 'Error message must never leak GEMINI_API_KEY');
+});
+

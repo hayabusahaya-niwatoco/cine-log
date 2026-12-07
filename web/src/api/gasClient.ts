@@ -1,29 +1,38 @@
 import {
+  buildDemoGmailImportCandidates,
+  buildDemoStreamingInfo,
   DEMO_MOVIES_SEED,
   DEMO_WATCHLIST_SEED,
   getDemoTmdbCatalogDetail,
+  pickDemoTonightMovie,
   searchDemoTmdbCatalog
 } from '../data/demoData';
 import type {
+  CheckStreamingParams,
+  CheckStreamingResult,
   ConnectionSettings,
   DeleteRecordResponse,
   GasAction,
   GasApiResponse,
   GetTmdbDetailResponse,
+  GmailSyncResult,
   ListAllResponse,
   MoveWatchlistToMovieResponse,
   Movie,
   PingResponse,
   SearchTmdbResponse,
+  TonightPickParams,
+  TonightPickResult,
   UpsertMovieResponse,
   UpsertWatchlistResponse,
   WatchlistItem,
   WatchlistPriority
 } from '../types/models';
+import { parseStreamingJpJson } from '../types/models';
 import { getTodayJstYmd } from '../utils/urlSafety';
 
 const STORAGE_KEY = 'cine_log_v2_connection_v1';
-const DEMO_STORE_KEY = 'cine_log_v2_demo_store_v1';
+const DEMO_STORE_KEY = 'cine_log_v2_demo_data_v2';
 
 const DEFAULT_SETTINGS: ConnectionSettings = {
   gasUrl: '',
@@ -268,6 +277,15 @@ export async function callGasApi<T extends { ok: true }>(
     } else if (parsed.error === 'MISSING_TMDB_API_KEY') {
       message =
         'GAS のスクリプトプロパティに TMDB_API_KEY が設定されていません。手動入力で保存するか、GAS 設定を確認してください。';
+    } else if (parsed.error === 'MISSING_GEMINI_API_KEY') {
+      message =
+        'GAS のスクリプトプロパティに GEMINI_API_KEY が設定されていません。GAS 設定を確認してください。';
+    } else if (parsed.error === 'MISSING_API_KEYS') {
+      message =
+        'GAS のスクリプトプロパティに TMDB_API_KEY / GEMINI_API_KEY が設定されていません。';
+    } else if (parsed.error === 'GMAIL_UNAVAILABLE') {
+      message =
+        'GAS 側で Gmail 権限が未承認です。GAS エディタから syncGmailTicketsTrigger を一度実行し、新バージョンで再デプロイしてください。';
     }
     throw new GasClientError(parsed.error || 'API_ERROR', message);
   }
@@ -700,6 +718,166 @@ export async function getTmdbDetail(
   return callGasApi<GetTmdbDetailResponse>(
     'get_tmdb_detail',
     { tmdb_id: trimmedId },
+    settings
+  );
+}
+
+/**
+ * Imports cinema booking confirmation emails from Gmail into `movies` (`status: 'inbox'`).
+ */
+export async function syncGmailTickets(
+  overrideSettings?: ConnectionSettings
+): Promise<GmailSyncResult> {
+  const settings = overrideSettings ?? loadConnectionSettings();
+
+  if (settings.demoMode) {
+    await delayMs(420);
+    const demo = loadDemoDataset();
+    const nowIso = new Date().toISOString();
+    const existingMsgIds = new Set(
+      demo.movies.map((m) => m.gmail_message_id).filter(Boolean)
+    );
+    const candidates = buildDemoGmailImportCandidates(nowIso);
+    const addedItems: Movie[] = [];
+    let skipped = 0;
+
+    for (const candidate of candidates) {
+      if (candidate.gmail_message_id && existingMsgIds.has(candidate.gmail_message_id)) {
+        skipped += 1;
+        continue;
+      }
+      demo.movies.unshift(candidate);
+      addedItems.push(candidate);
+      if (candidate.gmail_message_id) {
+        existingMsgIds.add(candidate.gmail_message_id);
+      }
+    }
+
+    if (addedItems.length > 0) {
+      saveDemoDataset(demo);
+    }
+
+    return {
+      ok: true,
+      scanned: addedItems.length,
+      added: addedItems.length,
+      skipped,
+      items: addedItems,
+      server_time: nowIso
+    };
+  }
+
+  return callGasApi<GmailSyncResult>('sync_gmail_tickets', {}, settings);
+}
+
+/**
+ * Checks Japanese streaming availability (TMDb Watch Providers JP + Gemini Search Grounding)
+ * for a Watchlist item and persists it to `watchlist.streaming_jp_json`.
+ */
+export async function checkStreaming(
+  params: CheckStreamingParams,
+  overrideSettings?: ConnectionSettings
+): Promise<CheckStreamingResult> {
+  const settings = overrideSettings ?? loadConnectionSettings();
+
+  if (settings.demoMode) {
+    await delayMs(440);
+    const demo = loadDemoDataset();
+    const nowIso = new Date().toISOString();
+    const watchlistId = (params.watchlist_id ?? '').trim();
+    const targetIdx = watchlistId
+      ? demo.watchlist.findIndex((w) => w.id === watchlistId)
+      : -1;
+    const existingItem = targetIdx >= 0 ? demo.watchlist[targetIdx] : null;
+
+    if (watchlistId && !existingItem) {
+      throw new GasClientError('NOT_FOUND', '対象の Watchlist アイテムが見つかりません。');
+    }
+
+    const streaming = buildDemoStreamingInfo(
+      {
+        title: params.title ?? existingItem?.title,
+        tmdb_id: params.tmdb_id ?? existingItem?.tmdb_id
+      },
+      nowIso
+    );
+
+    let updatedItem: WatchlistItem | null = null;
+    if (existingItem && targetIdx >= 0) {
+      updatedItem = {
+        ...existingItem,
+        streaming_jp_json: JSON.stringify(streaming),
+        streaming_checked_at: nowIso,
+        updated_at: nowIso
+      };
+      demo.watchlist[targetIdx] = updatedItem;
+      saveDemoDataset(demo);
+    }
+
+    return {
+      ok: true,
+      item: updatedItem,
+      streaming,
+      server_time: nowIso
+    };
+  }
+
+  return callGasApi<CheckStreamingResult>(
+    'check_streaming',
+    params as Record<string, unknown>,
+    settings
+  );
+}
+
+/**
+ * Asks Gemini 4 Hydrogen to pick 1 movie from the filtered Watchlist candidates for tonight.
+ */
+export async function aiTonightPick(
+  params: TonightPickParams = {},
+  overrideSettings?: ConnectionSettings
+): Promise<TonightPickResult> {
+  const settings = overrideSettings ?? loadConnectionSettings();
+
+  if (settings.demoMode) {
+    await delayMs(450);
+    const demo = loadDemoDataset();
+    let candidates = demo.watchlist.slice();
+
+    if (Array.isArray(params.watchlist_ids)) {
+      const idSet = new Set(params.watchlist_ids);
+      candidates = candidates.filter((w) => idSet.has(w.id));
+    }
+    if (params.streaming_only) {
+      candidates = candidates.filter((w) => {
+        const info = parseStreamingJpJson(w.streaming_jp_json);
+        return Boolean(info && info.flatrate.length > 0);
+      });
+    }
+    if (typeof params.max_runtime_min === 'number' && params.max_runtime_min > 0) {
+      const limit = params.max_runtime_min;
+      candidates = candidates.filter((w) => {
+        const rt = Number.parseInt(w.runtime_min, 10);
+        return !Number.isNaN(rt) && rt > 0 && rt <= limit;
+      });
+    }
+
+    if (candidates.length === 0) {
+      throw new GasClientError(
+        'VALIDATION_ERROR',
+        '条件に一致する Watchlist 候補がありません。フィルタ条件を緩めて再度お試しください。'
+      );
+    }
+
+    return {
+      ok: true,
+      pick: pickDemoTonightMovie(candidates, params.mood),
+      server_time: new Date().toISOString()
+    };
+  }
+
+  return callGasApi<TonightPickResult>(
+    'ai_tonight_pick',
+    params as Record<string, unknown>,
     settings
   );
 }

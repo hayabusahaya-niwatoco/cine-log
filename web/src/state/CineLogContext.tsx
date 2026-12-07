@@ -9,6 +9,8 @@ import {
 } from 'react';
 import type { ReactNode } from 'react';
 import {
+  aiTonightPick as callAiTonightPick,
+  checkStreaming as callCheckStreaming,
   deleteMovie,
   deleteWatchlist,
   GasClientError,
@@ -16,11 +18,21 @@ import {
   loadDemoDataset,
   moveWatchlistToMovie,
   resetDemoDataset,
+  syncGmailTickets as callSyncGmailTickets,
   upsertMovie,
   upsertWatchlist
 } from '../api/gasClient';
 import { useElapsedTimer } from '../hooks/useElapsedTimer';
-import type { ConnectionSettings, Movie, WatchlistItem } from '../types/models';
+import type {
+  CheckStreamingParams,
+  CheckStreamingResult,
+  ConnectionSettings,
+  GmailSyncResult,
+  Movie,
+  TonightPickParams,
+  TonightPickResult,
+  WatchlistItem
+} from '../types/models';
 
 const LIVE_CACHE_KEY = 'cine_log_v2_live_cache_v1';
 
@@ -83,6 +95,9 @@ export interface CineLogStoreValue {
     watchlistId: string,
     movieOverrides: Partial<Movie>
   ) => Promise<Movie>;
+  syncGmailTickets: () => Promise<GmailSyncResult>;
+  checkStreaming: (params: CheckStreamingParams) => Promise<CheckStreamingResult>;
+  aiTonightPick: (params?: TonightPickParams) => Promise<TonightPickResult>;
   resetDemoData: () => void;
 }
 
@@ -278,6 +293,49 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
     [persistIfLive]
   );
 
+  const syncGmailTickets = useCallback(async (): Promise<GmailSyncResult> => {
+    const res = await callSyncGmailTickets(settingsRef.current);
+    if (res.items.length > 0) {
+      const addedIds = new Set(res.items.map((item) => item.id));
+      const nextMovies = [
+        ...res.items,
+        ...moviesRef.current.filter((m) => !addedIds.has(m.id))
+      ];
+      moviesRef.current = nextMovies;
+      setMovies(nextMovies);
+      setLastSyncedAt(res.server_time);
+      persistIfLive(nextMovies, watchlistRef.current, res.server_time);
+    }
+    return res;
+  }, [persistIfLive]);
+
+  const checkStreaming = useCallback(
+    async (params: CheckStreamingParams): Promise<CheckStreamingResult> => {
+      const res = await callCheckStreaming(params, settingsRef.current);
+      if (res.item) {
+        const updatedItem = res.item;
+        const prev = watchlistRef.current;
+        const exists = prev.some((w) => w.id === updatedItem.id);
+        const nextWatchlist = exists
+          ? prev.map((w) => (w.id === updatedItem.id ? updatedItem : w))
+          : [updatedItem, ...prev];
+        watchlistRef.current = nextWatchlist;
+        setWatchlist(nextWatchlist);
+        setLastSyncedAt(res.server_time);
+        persistIfLive(moviesRef.current, nextWatchlist, res.server_time);
+      }
+      return res;
+    },
+    [persistIfLive]
+  );
+
+  const aiTonightPick = useCallback(
+    async (params: TonightPickParams = {}): Promise<TonightPickResult> => {
+      return callAiTonightPick(params, settingsRef.current);
+    },
+    []
+  );
+
   const resetDemoData = useCallback(() => {
     const fresh = resetDemoDataset();
     if (settingsRef.current.demoMode) {
@@ -308,6 +366,9 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
     saveWatchlistItem,
     removeWatchlistItem,
     promoteWatchlistToMovie,
+    syncGmailTickets,
+    checkStreaming,
+    aiTonightPick,
     resetDemoData
   };
 

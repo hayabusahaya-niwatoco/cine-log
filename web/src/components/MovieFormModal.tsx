@@ -251,10 +251,15 @@ export function MovieFormModal({
         : ''
       : form.watched_date.trim();
 
+    const isTriageConfirm = Boolean(existingMovie && existingMovie.status === 'inbox');
+
     const payload: Partial<Movie> & { title: string; id?: string } = {
       ...(existingMovie ? { id: existingMovie.id } : {}),
-      status: existingMovie?.status ?? 'logged',
+      status: isTriageConfirm ? 'logged' : existingMovie?.status ?? 'logged',
       source: existingMovie?.source ?? 'manual',
+      ...(existingMovie?.gmail_message_id
+        ? { gmail_message_id: existingMovie.gmail_message_id }
+        : {}),
       title: trimmedTitle,
       original_title: form.original_title.trim(),
       tmdb_id: form.tmdb_id.trim(),
@@ -295,12 +300,15 @@ export function MovieFormModal({
     }
   }
 
+  const isTriageConfirm = Boolean(existingMovie && existingMovie.status === 'inbox');
   const activeFormatTokens = splitTagTokens(form.format_tags);
   const modalTitle = promotingWatchlist
     ? '観た！ログへ移す'
-    : existingMovie
-      ? '鑑賞ログを編集'
-      : '映画を記録する';
+    : isTriageConfirm
+      ? '鑑賞ログを確定する'
+      : existingMovie
+        ? '鑑賞ログを編集'
+        : '映画を記録する';
 
   return (
     /* Mandatory UX Guardrail: NEVER attach onClick={onClose} to backdrop */
@@ -318,9 +326,11 @@ export function MovieFormModal({
               <span>
                 {promotingWatchlist
                   ? 'PROMOTE FROM WATCHLIST'
-                  : existingMovie
-                    ? 'EDIT ARCHIVE ENTRY'
-                    : 'NEW ARCHIVE ENTRY'}
+                  : isTriageConfirm
+                    ? 'POST-THEATER TRIAGE'
+                    : existingMovie
+                      ? 'EDIT ARCHIVE ENTRY'
+                      : 'NEW ARCHIVE ENTRY'}
               </span>
             </div>
             <h2 id="movie-form-modal-title" className="modal-header__title">
@@ -350,6 +360,23 @@ export function MovieFormModal({
                   Watchlist メモ: {promotingWatchlist.note}
                 </p>
               )}
+            </div>
+          )}
+
+          {isTriageConfirm && existingMovie && (
+            <div className="promotion-callout">
+              <div className="promotion-callout__title">
+                Gmail 予約チケットから自動取込された候補です（保存すると鑑賞ログとして確定します）
+              </div>
+              <p className="promotion-callout__note">
+                {[
+                  existingMovie.watched_date ? `鑑賞日: ${existingMovie.watched_date}` : '',
+                  existingMovie.venue_or_service ? `劇場: ${existingMovie.venue_or_service}` : '',
+                  existingMovie.format_tags ? `形式: ${existingMovie.format_tags}` : ''
+                ]
+                  .filter(Boolean)
+                  .join(' / ')}
+              </p>
             </div>
           )}
 
@@ -757,7 +784,9 @@ export function MovieFormModal({
                   ? '保存中...'
                   : promotingWatchlist
                     ? 'ログへ移す'
-                    : '保存'}
+                    : isTriageConfirm
+                      ? '確定してログへ保存'
+                      : '保存'}
               </span>
               {saveTimer.isRunning && (
                 <span className="elapsed-badge">{saveTimer.formattedElapsed}</span>

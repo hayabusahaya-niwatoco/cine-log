@@ -96,7 +96,7 @@ export interface ConnectionSettings {
 }
 
 /**
- * GAS Web API action names (Step 0–1).
+ * GAS Web API action names (Step 0–2).
  */
 export type GasAction =
   | 'ping'
@@ -107,7 +107,68 @@ export type GasAction =
   | 'delete_watchlist'
   | 'move_watchlist_to_movie'
   | 'search_tmdb'
-  | 'get_tmdb_detail';
+  | 'get_tmdb_detail'
+  | 'sync_gmail_tickets'
+  | 'check_streaming'
+  | 'ai_tonight_pick';
+
+export interface StreamingSource {
+  title: string;
+  url: string;
+}
+
+export interface StreamingJpInfo {
+  checked_at: string;
+  flatrate: string[];
+  rent: string[];
+  buy: string[];
+  note: string;
+  sources: StreamingSource[];
+}
+
+export interface GmailSyncResult {
+  ok: true;
+  scanned: number;
+  added: number;
+  skipped: number;
+  items: Movie[];
+  server_time: string;
+}
+
+export interface CheckStreamingParams {
+  watchlist_id?: string;
+  tmdb_id?: string;
+  title?: string;
+  original_title?: string;
+  release_date?: string;
+}
+
+export interface CheckStreamingResult {
+  ok: true;
+  item: WatchlistItem | null;
+  streaming: StreamingJpInfo;
+  server_time: string;
+}
+
+export interface TonightPickParams {
+  watchlist_ids?: string[];
+  mood?: string;
+  max_runtime_min?: number;
+  streaming_only?: boolean;
+}
+
+export interface TonightPickRecommendation {
+  watchlist_id: string;
+  title: string;
+  reason: string;
+  highlight_tags: string[];
+}
+
+export interface TonightPickResult {
+  ok: true;
+  pick: TonightPickRecommendation;
+  server_time: string;
+}
 
 export interface TmdbSearchCandidate {
   tmdb_id: string;
@@ -236,4 +297,56 @@ export function getCardReviewPreview(oneLiner: string, memo: string): string {
     .map((line) => line.trim())
     .filter(Boolean);
   return lines.slice(0, 2).join('\n');
+}
+
+/**
+ * Safely parses `watchlist.streaming_jp_json` into a normalized `StreamingJpInfo`.
+ * Returns `null` when empty or malformed.
+ */
+export function parseStreamingJpJson(rawJson: string | undefined | null): StreamingJpInfo | null {
+  if (!rawJson) {
+    return null;
+  }
+  const trimmed = rawJson.trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') {
+      return null;
+    }
+    const cleanStringList = (val: unknown): string[] =>
+      Array.isArray(val)
+        ? val
+            .filter((v): v is string => typeof v === 'string')
+            .map((v) => v.trim())
+            .filter(Boolean)
+        : [];
+    const cleanSources: StreamingSource[] = Array.isArray(parsed.sources)
+      ? parsed.sources
+          .filter(
+            (s: unknown): s is Partial<StreamingSource> =>
+              Boolean(s) &&
+              typeof s === 'object' &&
+              typeof (s as Record<string, unknown>).url === 'string'
+          )
+          .map((s) => ({
+            title: typeof s.title === 'string' && s.title.trim() ? s.title.trim() : '配信情報',
+            url: (s.url ?? '').trim()
+          }))
+          .filter((s) => Boolean(s.url))
+      : [];
+
+    return {
+      checked_at: typeof parsed.checked_at === 'string' ? parsed.checked_at : '',
+      flatrate: cleanStringList(parsed.flatrate),
+      rent: cleanStringList(parsed.rent),
+      buy: cleanStringList(parsed.buy),
+      note: typeof parsed.note === 'string' ? parsed.note.trim() : '',
+      sources: cleanSources
+    };
+  } catch {
+    return null;
+  }
 }
