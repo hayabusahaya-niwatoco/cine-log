@@ -1,0 +1,128 @@
+import { isUnknownWatchedDate } from '../types/models';
+
+/**
+ * Validates external image URLs strictly to `http:` or `https:` schemes
+ * to block `javascript:`, `data:`, or malformed protocol payloads.
+ */
+export function sanitizePosterUrl(rawUrl: string | undefined | null): string {
+  if (!rawUrl) {
+    return '';
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return '';
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.toString();
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Extracts a 4-digit year from `watched_date` while strictly excluding
+ * empty strings and `1900-01-01` (unknown watched dates).
+ */
+export function extractWatchedYear(watchedDate: string): string | null {
+  if (isUnknownWatchedDate(watchedDate)) {
+    return null;
+  }
+  const match = watchedDate.trim().match(/^(\d{4})/);
+  return match ? match[1] : null;
+}
+
+/**
+ * Extracts a concise release year or preserves free-form text (e.g. `公開未定`).
+ */
+export function formatReleaseYear(releaseDate: string): string {
+  const trimmed = releaseDate.trim();
+  if (!trimmed) {
+    return '';
+  }
+  const match = trimmed.match(/^(\d{4})/);
+  return match ? match[1] : trimmed;
+}
+
+/**
+ * Formats `watched_date` for editorial typography (`YYYY.MM.DD` or `日付不明`).
+ */
+export function formatWatchedDateLabel(watchedDate: string): string {
+  if (isUnknownWatchedDate(watchedDate)) {
+    return '日付不明';
+  }
+  const trimmed = watchedDate.trim();
+  const match = trimmed.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (match) {
+    return `${match[1]}.${match[2].padStart(2, '0')}.${match[3].padStart(2, '0')}`;
+  }
+  return trimmed;
+}
+
+/**
+ * Formats `YYYY-MM-DD` cleanly as `YYYY.MM.DD` when present.
+ */
+export function formatDotDate(dateStr: string): string {
+  const trimmed = dateStr.trim();
+  if (!trimmed) {
+    return '';
+  }
+  const match = trimmed.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (match) {
+    return `${match[1]}.${match[2].padStart(2, '0')}.${match[3].padStart(2, '0')}`;
+  }
+  return trimmed;
+}
+
+/**
+ * Returns today's date in `Asia/Tokyo` formatted as `YYYY-MM-DD`.
+ */
+export function getTodayJstYmd(): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Tokyo',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).formatToParts(new Date());
+    const y = parts.find((p) => p.type === 'year')?.value ?? '';
+    const m = parts.find((p) => p.type === 'month')?.value ?? '';
+    const d = parts.find((p) => p.type === 'day')?.value ?? '';
+    if (y && m && d) {
+      return `${y}-${m}-${d}`;
+    }
+  } catch {
+    // Fallback below
+  }
+  const now = new Date();
+  return now.toISOString().slice(0, 10);
+}
+
+/**
+ * Returns current 4-digit year in `Asia/Tokyo`.
+ */
+export function getCurrentJstYear(): string {
+  return getTodayJstYmd().slice(0, 4);
+}
+
+/**
+ * Splits comma / ideographic-comma separated tag strings into clean unique tokens.
+ */
+export function splitTagTokens(raw: string): string[] {
+  if (!raw) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[,、]/)) {
+    const token = part.trim();
+    if (token && !seen.has(token)) {
+      seen.add(token);
+      out.push(token);
+    }
+  }
+  return out;
+}

@@ -15,6 +15,9 @@
 var DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
 var LOCK_TIMEOUT_MS = 15000;
 var JST_TIMEZONE = 'Asia/Tokyo';
+var TMDB_API_BASE = 'https://api.themoviedb.org/3';
+var TMDB_POSTER_BASE = 'https://image.tmdb.org/t/p/w500';
+var TMDB_SEARCH_MAX_RESULTS = 8;
 
 var SHEET_SCHEMAS = {
   movies: [
@@ -160,6 +163,10 @@ function doPost(e) {
         return jsonOutput_(withScriptLock_(function () {
           return handleMoveWatchlistToMovie_(payload);
         }));
+      case 'search_tmdb':
+        return jsonOutput_(handleSearchTmdb_(props, payload));
+      case 'get_tmdb_detail':
+        return jsonOutput_(handleGetTmdbDetail_(props, payload));
       default:
         return jsonOutput_({
           ok: false,
@@ -488,6 +495,228 @@ function handleMoveWatchlistToMovie_(payload) {
     deleted_watchlist_id: watchlistId,
     server_time: nowIso
   };
+}
+
+function handleSearchTmdb_(props, payload) {
+  var credential = getTmdbCredential_(props);
+  var query = trimString_(payload && payload.query);
+  if (!query) {
+    throw createError_('VALIDATION_ERROR', 'query is required');
+  }
+
+  var year = trimString_(payload && payload.year);
+  var params = [
+    ['query', query],
+    ['language', 'ja-JP'],
+    ['include_adult', 'false']
+  ];
+  if (year) {
+    params.push(['year', year]);
+  }
+
+  var data = fetchTmdbJson_(credential, '/search/movie', params);
+  var rawResults = data && Array.isArray(data.results) ? data.results : [];
+  var limit = Math.min(rawResults.length, TMDB_SEARCH_MAX_RESULTS);
+  var candidates = [];
+
+  for (var i = 0; i < limit; i++) {
+    var item = rawResults[i] || {};
+    var title = trimString_(item.title) || trimString_(item.original_title);
+    candidates.push({
+      tmdb_id: item.id !== undefined && item.id !== null ? String(item.id) : '',
+      title: title,
+      original_title: trimString_(item.original_title),
+      release_date: trimString_(item.release_date),
+      poster_url: buildTmdbPosterUrl_(item.poster_path),
+      overview: trimString_(item.overview)
+    });
+  }
+
+  return {
+    ok: true,
+    results: candidates,
+    server_time: getNowIso_()
+  };
+}
+
+function handleGetTmdbDetail_(props, payload) {
+  var credential = getTmdbCredential_(props);
+  var tmdbId = trimString_(payload && payload.tmdb_id);
+  if (!tmdbId || !/^\d+$/.test(tmdbId)) {
+    throw createError_('VALIDATION_ERROR', 'Valid numeric tmdb_id is required');
+  }
+
+  var data = fetchTmdbJson_(credential, '/movie/' + tmdbId, [
+    ['language', 'ja-JP'],
+    ['append_to_response', 'credits']
+  ]);
+
+  var directors = [];
+  var seenDirectors = {};
+  var crewList = data && data.credits && Array.isArray(data.credits.crew)
+    ? data.credits.crew
+    : [];
+  for (var c = 0; c < crewList.length; c++) {
+    var crewMember = crewList[c];
+    if (crewMember && crewMember.job === 'Director') {
+      var dirName = trimString_(crewMember.name);
+      if (dirName && !seenDirectors[dirName]) {
+        seenDirectors[dirName] = true;
+        directors.push(dirName);
+      }
+    }
+  }
+
+  var topCast = [];
+  var castList = data && data.credits && Array.isArray(data.credits.cast)
+    ? data.credits.cast.slice().sort(function (a, b) {
+        var oa = a && typeof a.order === 'number' ? a.order : 999999;
+        var ob = b && typeof b.order === 'number' ? b.order : 999999;
+        return oa - ob;
+      })
+    : [];
+  for (var k = 0; k < castList.length && topCast.length < 3; k++) {
+    var castMember = castList[k];
+    var actorName = trimString_(castMember && castMember.name);
+    if (actorName) {
+      topCast.push(actorName);
+    }
+  }
+
+  var genreNames = [];
+  var genresList = data && Array.isArray(data.genres) ? data.genres : [];
+  for (var g = 0; g < genresList.length; g++) {
+    var gName = trimString_(genresList[g] && genresList[g].name);
+    if (gName) {
+      genreNames.push(gName);
+    }
+  }
+
+  var runtimeNum = data && typeof data.runtime === 'number'
+    ? data.runtime
+    : parseInt(trimString_(data && data.runtime), 10);
+  var runtimeMin = !isNaN(runtimeNum) && runtimeNum > 0 ? String(runtimeNum) : '';
+
+  var resolvedTitle = trimString_(data && data.title) || trimString_(data && data.original_title);
+
+  return {
+    ok: true,
+    detail: {
+      tmdb_id: data && data.id !== undefined && data.id !== null ? String(data.id) : tmdbId,
+      title: resolvedTitle,
+      original_title: trimString_(data && data.original_title),
+      release_date: trimString_(data && data.release_date),
+      poster_url: buildTmdbPosterUrl_(data && data.poster_path),
+      director: directors.join('、'),
+      cast: topCast.join('、'),
+      genres: genreNames.join(','),
+      runtime_min: runtimeMin,
+      overview: trimString_(data && data.overview)
+    },
+    server_time: getNowIso_()
+  };
+}
+
+function getTmdbCredential_(props) {
+  var raw = trimString_(props && props.getProperty('TMDB_API_KEY'));
+  if (!raw) {
+    throw createError_(
+      'MISSING_TMDB_API_KEY',
+      'Script Property TMDB_API_KEY is not configured in GAS'
+    );
+  }
+  if (/^Bearer\s+eyJ/i.test(raw)) {
+    return trimString_(raw.replace(/^Bearer\s+/i, ''));
+  }
+  return raw;
+}
+
+function isTmdbBearerToken_(credential) {
+  return typeof credential === 'string' && credential.indexOf('eyJ') === 0;
+}
+
+function buildTmdbPosterUrl_(posterPath) {
+  var cleaned = trimString_(posterPath);
+  if (!cleaned) {
+    return '';
+  }
+  var normalizedPath = cleaned.charAt(0) === '/' ? cleaned : '/' + cleaned;
+  return TMDB_POSTER_BASE + normalizedPath;
+}
+
+function fetchTmdbJson_(credential, endpointPath, queryPairs) {
+  var useBearer = isTmdbBearerToken_(credential);
+  var allPairs = [];
+
+  if (!useBearer) {
+    allPairs.push(['api_key', credential]);
+  }
+  for (var i = 0; i < queryPairs.length; i++) {
+    allPairs.push(queryPairs[i]);
+  }
+
+  var queryParts = [];
+  for (var q = 0; q < allPairs.length; q++) {
+    queryParts.push(
+      encodeURIComponent(allPairs[q][0]) + '=' + encodeURIComponent(allPairs[q][1])
+    );
+  }
+
+  var url = TMDB_API_BASE + endpointPath + (queryParts.length > 0 ? '?' + queryParts.join('&') : '');
+  var headers = {
+    Accept: 'application/json'
+  };
+  if (useBearer) {
+    headers.Authorization = 'Bearer ' + credential;
+  }
+
+  var response;
+  try {
+    response = UrlFetchApp.fetch(url, {
+      method: 'get',
+      headers: headers,
+      muteHttpExceptions: true
+    });
+  } catch (netErr) {
+    var netMsg = redactSecret_(
+      netErr && netErr.message ? String(netErr.message) : String(netErr),
+      credential
+    );
+    throw createError_('TMDB_NETWORK_ERROR', 'Failed to connect to TMDb API: ' + netMsg);
+  }
+
+  var statusCode = response.getResponseCode();
+  var bodyText = response.getContentText();
+
+  if (statusCode < 200 || statusCode >= 300) {
+    var apiDetail = '';
+    try {
+      var errObj = JSON.parse(bodyText);
+      if (errObj && errObj.status_message) {
+        apiDetail = ': ' + redactSecret_(String(errObj.status_message), credential);
+      }
+    } catch (ignoreErr) {
+      // Non-JSON upstream error body
+    }
+    throw createError_(
+      'TMDB_API_ERROR',
+      'TMDb API error (HTTP ' + String(statusCode) + ')' + apiDetail
+    );
+  }
+
+  try {
+    return JSON.parse(bodyText);
+  } catch (parseErr) {
+    throw createError_('TMDB_INVALID_JSON', 'Invalid JSON returned from TMDb API');
+  }
+}
+
+function redactSecret_(text, secret) {
+  if (!text || !secret) {
+    return text || '';
+  }
+  var encoded = encodeURIComponent(secret);
+  return String(text).split(secret).join('[REDACTED]').split(encoded).join('[REDACTED]');
 }
 
 // ============================================================================

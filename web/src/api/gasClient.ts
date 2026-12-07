@@ -1,24 +1,40 @@
+import {
+  DEMO_MOVIES_SEED,
+  DEMO_WATCHLIST_SEED,
+  getDemoTmdbCatalogDetail,
+  searchDemoTmdbCatalog
+} from '../data/demoData';
 import type {
   ConnectionSettings,
   DeleteRecordResponse,
   GasAction,
   GasApiResponse,
+  GetTmdbDetailResponse,
   ListAllResponse,
   MoveWatchlistToMovieResponse,
   Movie,
   PingResponse,
+  SearchTmdbResponse,
   UpsertMovieResponse,
   UpsertWatchlistResponse,
-  WatchlistItem
+  WatchlistItem,
+  WatchlistPriority
 } from '../types/models';
+import { getTodayJstYmd } from '../utils/urlSafety';
 
 const STORAGE_KEY = 'cine_log_v2_connection_v1';
+const DEMO_STORE_KEY = 'cine_log_v2_demo_store_v1';
 
 const DEFAULT_SETTINGS: ConnectionSettings = {
   gasUrl: '',
   passcode: '',
   demoMode: false
 };
+
+interface DemoStoreSnapshot {
+  movies: Movie[];
+  watchlist: WatchlistItem[];
+}
 
 export class GasClientError extends Error {
   public readonly code: string;
@@ -80,6 +96,80 @@ export function clearConnectionCredentials(keepDemoMode = false): ConnectionSett
     demoMode: keepDemoMode
   };
   return saveConnectionSettings(next);
+}
+
+/**
+ * Loads isolated Demo Mode dataset from localStorage, seeding from fixtures if absent.
+ */
+export function loadDemoDataset(): DemoStoreSnapshot {
+  const defaultSnapshot: DemoStoreSnapshot = {
+    movies: DEMO_MOVIES_SEED.map((m) => ({ ...m })),
+    watchlist: DEMO_WATCHLIST_SEED.map((w) => ({ ...w }))
+  };
+
+  if (typeof window === 'undefined') {
+    return defaultSnapshot;
+  }
+
+  try {
+    const raw = window.localStorage.getItem(DEMO_STORE_KEY);
+    if (!raw) {
+      window.localStorage.setItem(DEMO_STORE_KEY, JSON.stringify(defaultSnapshot));
+      return defaultSnapshot;
+    }
+    const parsed = JSON.parse(raw) as Partial<DemoStoreSnapshot>;
+    if (!Array.isArray(parsed.movies) || !Array.isArray(parsed.watchlist)) {
+      window.localStorage.setItem(DEMO_STORE_KEY, JSON.stringify(defaultSnapshot));
+      return defaultSnapshot;
+    }
+    return {
+      movies: parsed.movies,
+      watchlist: parsed.watchlist
+    };
+  } catch {
+    return defaultSnapshot;
+  }
+}
+
+function saveDemoDataset(snapshot: DemoStoreSnapshot): void {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(DEMO_STORE_KEY, JSON.stringify(snapshot));
+    } catch {
+      // Ignore quota errors
+    }
+  }
+}
+
+/**
+ * Resets Demo Mode dataset back to initial fixture state.
+ */
+export function resetDemoDataset(): DemoStoreSnapshot {
+  const fresh: DemoStoreSnapshot = {
+    movies: DEMO_MOVIES_SEED.map((m) => ({ ...m })),
+    watchlist: DEMO_WATCHLIST_SEED.map((w) => ({ ...w }))
+  };
+  saveDemoDataset(fresh);
+  return fresh;
+}
+
+function delayMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function generateClientUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `demo-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function normalizePriority(val: string | undefined): WatchlistPriority {
+  const trimmed = (val ?? '').trim().toLowerCase();
+  if (trimmed === 'high' || val === '高') return 'high';
+  if (trimmed === 'medium' || val === '中') return 'medium';
+  if (trimmed === 'low' || val === '低') return 'low';
+  return '';
 }
 
 function validateGasUrl(urlStr: string): string {
@@ -172,10 +262,13 @@ export async function callGasApi<T extends { ok: true }>(
   }
 
   if (!parsed.ok) {
-    const message =
-      parsed.error === 'UNAUTHORIZED'
-        ? 'パスコードが一致しないか、GAS 側の API_PASSCODE が未設定です。'
-        : parsed.message || 'GAS API エラーが発生しました。';
+    let message = parsed.message || 'GAS API エラーが発生しました。';
+    if (parsed.error === 'UNAUTHORIZED') {
+      message = 'パスコードが一致しないか、GAS 側の API_PASSCODE が未設定です。';
+    } else if (parsed.error === 'MISSING_TMDB_API_KEY') {
+      message =
+        'GAS のスクリプトプロパティに TMDB_API_KEY が設定されていません。手動入力で保存するか、GAS 設定を確認してください。';
+    }
     throw new GasClientError(parsed.error || 'API_ERROR', message);
   }
 
@@ -191,15 +284,16 @@ export async function pingBackend(
   const settings = overrideSettings ?? loadConnectionSettings();
 
   if (settings.demoMode) {
-    await new Promise((resolve) => window.setTimeout(resolve, 380));
+    await delayMs(360);
+    const demo = loadDemoDataset();
     return {
       ok: true,
       isDemoMock: true,
       sheets: {
-        movies: { exists: true, count: 24 },
-        watchlist: { exists: true, count: 9 },
-        ai_dismissed: { exists: true, count: 3 },
-        settings_cache: { exists: true, count: 1 }
+        movies: { exists: true, count: demo.movies.length },
+        watchlist: { exists: true, count: demo.watchlist.length },
+        ai_dismissed: { exists: true, count: 0 },
+        settings_cache: { exists: true, count: 0 }
       },
       config: {
         hasTmdbKey: true,
@@ -215,56 +309,397 @@ export async function pingBackend(
   return callGasApi<PingResponse>('ping', {}, settings);
 }
 
-export async function fetchAllRecords(
+/**
+ * Fetches all 4 sheets (or incremental `since` records) from GAS or Demo Mode store.
+ */
+export async function listAll(
   since?: string,
   overrideSettings?: ConnectionSettings
 ): Promise<ListAllResponse> {
+  const settings = overrideSettings ?? loadConnectionSettings();
+
+  if (settings.demoMode) {
+    await delayMs(340);
+    const demo = loadDemoDataset();
+    return {
+      ok: true,
+      movies: demo.movies,
+      watchlist: demo.watchlist,
+      ai_dismissed: [],
+      settings_cache: [],
+      server_time: new Date().toISOString()
+    };
+  }
+
   return callGasApi<ListAllResponse>(
     'list_all',
     since ? { since } : {},
-    overrideSettings
+    settings
   );
 }
 
+export const fetchAllRecords = listAll;
+
+/**
+ * Creates or updates a `Movie` record by UUID.
+ */
 export async function upsertMovie(
-  movie: Partial<Movie> & { title?: string; id?: string },
+  movieInput: Partial<Movie> & { title?: string; id?: string },
   overrideSettings?: ConnectionSettings
 ): Promise<UpsertMovieResponse> {
-  return callGasApi<UpsertMovieResponse>('upsert_movie', { movie }, overrideSettings);
+  const settings = overrideSettings ?? loadConnectionSettings();
+
+  if (settings.demoMode) {
+    await delayMs(300);
+    const demo = loadDemoDataset();
+    const nowIso = new Date().toISOString();
+    const targetId = (movieInput.id ?? '').trim() || generateClientUuid();
+    const existingIdx = demo.movies.findIndex((m) => m.id === targetId);
+    const existing = existingIdx >= 0 ? demo.movies[existingIdx] : null;
+
+    if (!existing && !(movieInput.title ?? '').trim()) {
+      throw new GasClientError('VALIDATION_ERROR', '作品タイトルを入力してください。');
+    }
+
+    const merged: Movie = {
+      id: targetId,
+      status: movieInput.status ?? existing?.status ?? 'logged',
+      source: movieInput.source ?? existing?.source ?? 'manual',
+      gmail_message_id: movieInput.gmail_message_id ?? existing?.gmail_message_id ?? '',
+      title: (movieInput.title ?? existing?.title ?? '').trim(),
+      original_title: (movieInput.original_title ?? existing?.original_title ?? '').trim(),
+      tmdb_id: (movieInput.tmdb_id ?? existing?.tmdb_id ?? '').trim(),
+      poster_url: (movieInput.poster_url ?? existing?.poster_url ?? '').trim(),
+      svg_poster_file_id: movieInput.svg_poster_file_id ?? existing?.svg_poster_file_id ?? '',
+      release_date: (movieInput.release_date ?? existing?.release_date ?? '').trim(),
+      director: (movieInput.director ?? existing?.director ?? '').trim(),
+      cast: (movieInput.cast ?? existing?.cast ?? '').trim(),
+      genres: (movieInput.genres ?? existing?.genres ?? '').trim(),
+      runtime_min: (movieInput.runtime_min ?? existing?.runtime_min ?? '').trim(),
+      watched_date:
+        movieInput.watched_date !== undefined
+          ? movieInput.watched_date.trim()
+          : existing?.watched_date ?? '',
+      rating:
+        movieInput.rating !== undefined
+          ? movieInput.rating.trim()
+          : existing?.rating ?? '',
+      one_liner:
+        movieInput.one_liner !== undefined
+          ? movieInput.one_liner.trim()
+          : existing?.one_liner ?? '',
+      memo:
+        movieInput.memo !== undefined
+          ? movieInput.memo.trim()
+          : existing?.memo ?? '',
+      watch_method:
+        movieInput.watch_method !== undefined
+          ? movieInput.watch_method.trim()
+          : existing?.watch_method ?? '',
+      venue_or_service:
+        movieInput.venue_or_service !== undefined
+          ? movieInput.venue_or_service.trim()
+          : existing?.venue_or_service ?? '',
+      format_tags:
+        movieInput.format_tags !== undefined
+          ? movieInput.format_tags.trim()
+          : existing?.format_tags ?? '',
+      mood_tags:
+        movieInput.mood_tags !== undefined
+          ? movieInput.mood_tags.trim()
+          : existing?.mood_tags ?? '',
+      year_best_rank:
+        movieInput.year_best_rank !== undefined
+          ? movieInput.year_best_rank.trim()
+          : existing?.year_best_rank ?? '',
+      created_at: existing?.created_at ?? nowIso,
+      updated_at: nowIso
+    };
+
+    if (existingIdx >= 0) {
+      demo.movies[existingIdx] = merged;
+    } else {
+      demo.movies.unshift(merged);
+    }
+    saveDemoDataset(demo);
+
+    return {
+      ok: true,
+      movie: merged,
+      server_time: nowIso
+    };
+  }
+
+  return callGasApi<UpsertMovieResponse>('upsert_movie', { movie: movieInput }, settings);
 }
 
+/**
+ * Deletes a `Movie` record by UUID.
+ */
 export async function deleteMovie(
   id: string,
   overrideSettings?: ConnectionSettings
 ): Promise<DeleteRecordResponse> {
-  return callGasApi<DeleteRecordResponse>('delete_movie', { id }, overrideSettings);
+  const settings = overrideSettings ?? loadConnectionSettings();
+
+  if (settings.demoMode) {
+    await delayMs(260);
+    const demo = loadDemoDataset();
+    const before = demo.movies.length;
+    demo.movies = demo.movies.filter((m) => m.id !== id);
+    saveDemoDataset(demo);
+    return {
+      ok: true,
+      id,
+      deleted: demo.movies.length < before,
+      server_time: new Date().toISOString()
+    };
+  }
+
+  return callGasApi<DeleteRecordResponse>('delete_movie', { id }, settings);
 }
 
-export async function upsertWatchlistItem(
-  item: Partial<WatchlistItem> & { title?: string; id?: string },
+/**
+ * Creates or updates a `WatchlistItem` record by UUID.
+ */
+export async function upsertWatchlist(
+  itemInput: Partial<WatchlistItem> & { title?: string; id?: string },
   overrideSettings?: ConnectionSettings
 ): Promise<UpsertWatchlistResponse> {
-  return callGasApi<UpsertWatchlistResponse>('upsert_watchlist', { item }, overrideSettings);
+  const settings = overrideSettings ?? loadConnectionSettings();
+
+  if (settings.demoMode) {
+    await delayMs(300);
+    const demo = loadDemoDataset();
+    const nowIso = new Date().toISOString();
+    const targetId = (itemInput.id ?? '').trim() || generateClientUuid();
+    const existingIdx = demo.watchlist.findIndex((w) => w.id === targetId);
+    const existing = existingIdx >= 0 ? demo.watchlist[existingIdx] : null;
+
+    if (!existing && !(itemInput.title ?? '').trim()) {
+      throw new GasClientError('VALIDATION_ERROR', '作品タイトルを入力してください。');
+    }
+
+    const merged: WatchlistItem = {
+      id: targetId,
+      added_date:
+        itemInput.added_date !== undefined
+          ? itemInput.added_date.trim()
+          : existing?.added_date ?? getTodayJstYmd(),
+      title: (itemInput.title ?? existing?.title ?? '').trim(),
+      original_title: (itemInput.original_title ?? existing?.original_title ?? '').trim(),
+      tmdb_id: (itemInput.tmdb_id ?? existing?.tmdb_id ?? '').trim(),
+      poster_url: (itemInput.poster_url ?? existing?.poster_url ?? '').trim(),
+      release_date: (itemInput.release_date ?? existing?.release_date ?? '').trim(),
+      director: (itemInput.director ?? existing?.director ?? '').trim(),
+      cast: (itemInput.cast ?? existing?.cast ?? '').trim(),
+      genres: (itemInput.genres ?? existing?.genres ?? '').trim(),
+      runtime_min: (itemInput.runtime_min ?? existing?.runtime_min ?? '').trim(),
+      mood_tags:
+        itemInput.mood_tags !== undefined
+          ? itemInput.mood_tags.trim()
+          : existing?.mood_tags ?? '',
+      priority:
+        itemInput.priority !== undefined
+          ? normalizePriority(itemInput.priority)
+          : existing?.priority ?? '',
+      planned_format:
+        itemInput.planned_format !== undefined
+          ? itemInput.planned_format.trim()
+          : existing?.planned_format ?? '',
+      note:
+        itemInput.note !== undefined
+          ? itemInput.note.trim()
+          : existing?.note ?? '',
+      streaming_jp_json: itemInput.streaming_jp_json ?? existing?.streaming_jp_json ?? '',
+      streaming_checked_at:
+        itemInput.streaming_checked_at ?? existing?.streaming_checked_at ?? '',
+      created_at: existing?.created_at ?? nowIso,
+      updated_at: nowIso
+    };
+
+    if (existingIdx >= 0) {
+      demo.watchlist[existingIdx] = merged;
+    } else {
+      demo.watchlist.unshift(merged);
+    }
+    saveDemoDataset(demo);
+
+    return {
+      ok: true,
+      item: merged,
+      server_time: nowIso
+    };
+  }
+
+  return callGasApi<UpsertWatchlistResponse>(
+    'upsert_watchlist',
+    { item: itemInput },
+    settings
+  );
 }
 
-export async function deleteWatchlistItem(
+export const upsertWatchlistItem = upsertWatchlist;
+
+/**
+ * Deletes a `WatchlistItem` record by UUID.
+ */
+export async function deleteWatchlist(
   id: string,
   overrideSettings?: ConnectionSettings
 ): Promise<DeleteRecordResponse> {
-  return callGasApi<DeleteRecordResponse>('delete_watchlist', { id }, overrideSettings);
+  const settings = overrideSettings ?? loadConnectionSettings();
+
+  if (settings.demoMode) {
+    await delayMs(260);
+    const demo = loadDemoDataset();
+    const before = demo.watchlist.length;
+    demo.watchlist = demo.watchlist.filter((w) => w.id !== id);
+    saveDemoDataset(demo);
+    return {
+      ok: true,
+      id,
+      deleted: demo.watchlist.length < before,
+      server_time: new Date().toISOString()
+    };
+  }
+
+  return callGasApi<DeleteRecordResponse>('delete_watchlist', { id }, settings);
 }
 
+export const deleteWatchlistItem = deleteWatchlist;
+
+/**
+ * Atomically promotes a Watchlist item into a logged `Movie` and removes it from Watchlist.
+ */
 export async function moveWatchlistToMovie(
   watchlistId: string,
   movieOverrides: Partial<Movie> = {},
   overrideSettings?: ConnectionSettings
 ): Promise<MoveWatchlistToMovieResponse> {
+  const settings = overrideSettings ?? loadConnectionSettings();
+
+  if (settings.demoMode) {
+    await delayMs(340);
+    const demo = loadDemoDataset();
+    const watchItem = demo.watchlist.find((w) => w.id === watchlistId);
+    if (!watchItem) {
+      throw new GasClientError('NOT_FOUND', '対象の Watchlist アイテムが見つかりません。');
+    }
+
+    const nowIso = new Date().toISOString();
+    const newMovie: Movie = {
+      id: generateClientUuid(),
+      status: 'logged',
+      source: 'manual',
+      gmail_message_id: '',
+      title: (movieOverrides.title ?? watchItem.title).trim(),
+      original_title: (movieOverrides.original_title ?? watchItem.original_title).trim(),
+      tmdb_id: (movieOverrides.tmdb_id ?? watchItem.tmdb_id).trim(),
+      poster_url: (movieOverrides.poster_url ?? watchItem.poster_url).trim(),
+      svg_poster_file_id: '',
+      release_date: (movieOverrides.release_date ?? watchItem.release_date).trim(),
+      director: (movieOverrides.director ?? watchItem.director).trim(),
+      cast: (movieOverrides.cast ?? watchItem.cast).trim(),
+      genres: (movieOverrides.genres ?? watchItem.genres).trim(),
+      runtime_min: (movieOverrides.runtime_min ?? watchItem.runtime_min).trim(),
+      watched_date:
+        movieOverrides.watched_date !== undefined
+          ? movieOverrides.watched_date.trim()
+          : getTodayJstYmd(),
+      rating: (movieOverrides.rating ?? '').trim(),
+      one_liner: (movieOverrides.one_liner ?? '').trim(),
+      memo: (movieOverrides.memo ?? '').trim(),
+      watch_method: (
+        movieOverrides.watch_method ??
+        (watchItem.planned_format === '配信待ち' ? '配信' : watchItem.planned_format)
+      ).trim(),
+      venue_or_service: (movieOverrides.venue_or_service ?? '').trim(),
+      format_tags: (movieOverrides.format_tags ?? '').trim(),
+      mood_tags: (movieOverrides.mood_tags ?? watchItem.mood_tags).trim(),
+      year_best_rank: (movieOverrides.year_best_rank ?? '').trim(),
+      created_at: nowIso,
+      updated_at: nowIso
+    };
+
+    demo.movies.unshift(newMovie);
+    demo.watchlist = demo.watchlist.filter((w) => w.id !== watchlistId);
+    saveDemoDataset(demo);
+
+    return {
+      ok: true,
+      movie: newMovie,
+      deleted_watchlist_id: watchlistId,
+      server_time: nowIso
+    };
+  }
+
   return callGasApi<MoveWatchlistToMovieResponse>(
     'move_watchlist_to_movie',
     {
       watchlist_id: watchlistId,
       movie: movieOverrides
     },
-    overrideSettings
+    settings
+  );
+}
+
+/**
+ * Searches TMDb movie candidates via GAS (`search_tmdb`) or Demo Mode mock catalog.
+ */
+export async function searchTmdb(
+  query: string,
+  year?: string,
+  overrideSettings?: ConnectionSettings
+): Promise<SearchTmdbResponse> {
+  const trimmedQuery = query.trim();
+  if (!trimmedQuery) {
+    throw new GasClientError('VALIDATION_ERROR', '検索キーワードを入力してください。');
+  }
+
+  const settings = overrideSettings ?? loadConnectionSettings();
+  if (settings.demoMode) {
+    await delayMs(350);
+    return {
+      ok: true,
+      results: searchDemoTmdbCatalog(trimmedQuery, year),
+      server_time: new Date().toISOString()
+    };
+  }
+
+  const payload: Record<string, unknown> = { query: trimmedQuery };
+  if (year && year.trim()) {
+    payload.year = year.trim();
+  }
+  return callGasApi<SearchTmdbResponse>('search_tmdb', payload, settings);
+}
+
+/**
+ * Fetches full Japanese TMDb movie detail & credits (`get_tmdb_detail`) via GAS or Demo Mode mock catalog.
+ */
+export async function getTmdbDetail(
+  tmdbId: string,
+  overrideSettings?: ConnectionSettings,
+  demoFallbackTitle?: string
+): Promise<GetTmdbDetailResponse> {
+  const trimmedId = tmdbId.trim();
+  if (!trimmedId) {
+    throw new GasClientError('VALIDATION_ERROR', 'TMDb ID が指定されていません。');
+  }
+
+  const settings = overrideSettings ?? loadConnectionSettings();
+  if (settings.demoMode) {
+    await delayMs(310);
+    return {
+      ok: true,
+      detail: getDemoTmdbCatalogDetail(trimmedId, demoFallbackTitle),
+      server_time: new Date().toISOString()
+    };
+  }
+
+  return callGasApi<GetTmdbDetailResponse>(
+    'get_tmdb_detail',
+    { tmdb_id: trimmedId },
+    settings
   );
 }

@@ -64,6 +64,10 @@
   --space-6: 48px;
   --space-8: 64px;
 
+  /* Editorial Rating Ink (Warm Amber, never neon blue) */
+  --star-filled: #b45309;
+  --star-empty: #d1d5db;
+
   /* Radii & Layout Metrics */
   --radius-sm: 6px;
   --radius-md: 8px;
@@ -71,6 +75,7 @@
   --tap-target-min: 44px;
   --bottom-nav-height: 60px;
   --container-max-width: 880px;
+  --container-wide-width: 1120px;
 
   /* Motion */
   --transition-fast: 140ms cubic-bezier(0.2, 0, 0, 1);

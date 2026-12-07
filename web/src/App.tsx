@@ -5,7 +5,10 @@ import {
   saveConnectionSettings
 } from './api/gasClient';
 import { EditorialPlaceholder } from './components/EditorialPlaceholder';
+import { LogsView } from './components/LogsView';
 import { SettingsView } from './components/SettingsView';
+import { WatchlistView } from './components/WatchlistView';
+import { CineLogProvider, useCineLogStore } from './state/CineLogContext';
 import type { ConnectionSettings, NavTabId } from './types/models';
 
 interface NavItem {
@@ -115,24 +118,23 @@ const NAV_ITEMS: NavItem[] = [
   }
 ];
 
-export function App() {
-  const [settings, setSettings] = useState<ConnectionSettings>(() =>
-    loadConnectionSettings()
-  );
-  const [activeTab, setActiveTab] = useState<NavTabId>(() => {
-    const initial = loadConnectionSettings();
-    return initial.gasUrl || initial.demoMode ? 'logs' : 'settings';
-  });
+interface AppShellInnerProps {
+  settings: ConnectionSettings;
+  onSettingsChange: (next: ConnectionSettings) => void;
+  activeTab: NavTabId;
+  setActiveTab: (next: NavTabId) => void;
+  onEnableDemoMode: () => void;
+}
 
+function AppShellInner({
+  settings,
+  onSettingsChange,
+  activeTab,
+  setActiveTab,
+  onEnableDemoMode
+}: AppShellInnerProps) {
+  const { resetDemoData } = useCineLogStore();
   const hasCredentials = Boolean(settings.gasUrl && settings.passcode);
-
-  function handleEnableDemoMode() {
-    const updated = saveConnectionSettings({
-      ...settings,
-      demoMode: true
-    });
-    setSettings(updated);
-  }
 
   return (
     <div className="app-shell">
@@ -143,16 +145,26 @@ export function App() {
               <span className="accent-dot" aria-hidden="true" />
               <span>DEMO MODE — ローカルモック表示中（GAS 未通信）</span>
             </span>
-            {activeTab !== 'settings' && (
+            <div className="demo-banner__actions">
               <button
-                id="btn-demo-banner-settings"
+                id="btn-demo-banner-reset"
                 type="button"
                 className="demo-banner__link"
-                onClick={() => setActiveTab('settings')}
+                onClick={resetDemoData}
               >
-                設定を開く
+                初期データに戻す
               </button>
-            )}
+              {activeTab !== 'settings' && (
+                <button
+                  id="btn-demo-banner-settings"
+                  type="button"
+                  className="demo-banner__link"
+                  onClick={() => setActiveTab('settings')}
+                >
+                  設定を開く
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -201,15 +213,31 @@ export function App() {
         </div>
       </header>
 
-      <main className="editorial-main">
+      <main
+        className={`editorial-main ${
+          activeTab === 'logs' || activeTab === 'watchlist'
+            ? 'editorial-main--wide'
+            : ''
+        }`.trim()}
+      >
         {activeTab === 'settings' ? (
-          <SettingsView settings={settings} onSettingsChange={setSettings} />
+          <SettingsView settings={settings} onSettingsChange={onSettingsChange} />
+        ) : activeTab === 'logs' ? (
+          <LogsView
+            onOpenSettings={() => setActiveTab('settings')}
+            onEnableDemoMode={onEnableDemoMode}
+          />
+        ) : activeTab === 'watchlist' ? (
+          <WatchlistView
+            onOpenSettings={() => setActiveTab('settings')}
+            onEnableDemoMode={onEnableDemoMode}
+          />
         ) : (
           <EditorialPlaceholder
             tabId={activeTab}
             settings={settings}
             onOpenSettings={() => setActiveTab('settings')}
-            onEnableDemoMode={handleEnableDemoMode}
+            onEnableDemoMode={onEnableDemoMode}
           />
         )}
       </main>
@@ -233,5 +261,35 @@ export function App() {
         </ul>
       </nav>
     </div>
+  );
+}
+
+export function App() {
+  const [settings, setSettings] = useState<ConnectionSettings>(() =>
+    loadConnectionSettings()
+  );
+  const [activeTab, setActiveTab] = useState<NavTabId>(() => {
+    const initial = loadConnectionSettings();
+    return initial.gasUrl || initial.demoMode ? 'logs' : 'settings';
+  });
+
+  function handleEnableDemoMode() {
+    const updated = saveConnectionSettings({
+      ...settings,
+      demoMode: true
+    });
+    setSettings(updated);
+  }
+
+  return (
+    <CineLogProvider settings={settings}>
+      <AppShellInner
+        settings={settings}
+        onSettingsChange={setSettings}
+        activeTab={activeTab}
+        setActiveTab={setActiveTab}
+        onEnableDemoMode={handleEnableDemoMode}
+      />
+    </CineLogProvider>
   );
 }
