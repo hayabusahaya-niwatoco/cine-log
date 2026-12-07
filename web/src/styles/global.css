@@ -2108,3 +2108,64 @@ textarea {
     grid-template-columns: repeat(5, minmax(0, 1fr));
   }
 }
+
+/* Wide Desktop Container & 2-Column Editorial Card Grid (>= 1200px) */
+@media (min-width: 1200px) {
+  :root {
+    --container-wide-width: 1440px;
+  }
+
+  .movie-editorial-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
+    align-items: stretch;
+  }
+
+  .movie-editorial-card {
+    display: flex;
+  }
+
+  .movie-editorial-card__hit {
+    height: 100%;
+    padding: 20px;
+    grid-template-columns: 96px minmax(0, 1fr);
+    gap: var(--space-2);
+  }
+
+  .movie-editorial-card__poster {
+    width: 96px;
+  }
+
+  .watchlist-editorial-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--space-2);
+    align-items: stretch;
+  }
+
+  .watchlist-card {
+    height: 100%;
+    padding: 20px;
+    grid-template-columns: 96px minmax(0, 1fr);
+    gap: var(--space-2);
+  }
+
+  .watchlist-card__poster {
+    width: 96px;
+  }
+
+  .watchlist-card__body {
+    height: 100%;
+  }
+
+  .watchlist-card__actions {
+    margin-top: auto;
+    padding-top: var(--space-1-5);
+  }
+
+  .poster-grid {
+    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  }
+}
+
