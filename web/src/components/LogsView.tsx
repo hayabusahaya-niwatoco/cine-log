@@ -1,4 +1,6 @@
 import { useMemo, useState } from 'react';
+import { GasClientError } from '../api/gasClient';
+import { useElapsedTimer } from '../hooks/useElapsedTimer';
 import { useCineLogStore } from '../state/CineLogContext';
 import type { Movie } from '../types/models';
 import {
@@ -99,7 +101,8 @@ export function LogsView({ onOpenSettings, onEnableDemoMode }: LogsViewProps) {
     dismissSyncError,
     refreshAll,
     saveMovie,
-    removeMovie
+    removeMovie,
+    syncGmailTickets
   } = useCineLogStore();
 
   const [keyword, setKeyword] = useState('');
@@ -113,11 +116,67 @@ export function LogsView({ onOpenSettings, onEnableDemoMode }: LogsViewProps) {
   const [isCreating, setIsCreating] = useState(false);
   const [editingMovie, setEditingMovie] = useState<Movie | null>(null);
 
-  // Step 1 displays confirmed `logged` entries (`inbox` triage is Step 2)
+  const [confirmSkipInboxId, setConfirmSkipInboxId] = useState<string | null>(null);
+  const [triageNotice, setTriageNotice] = useState<string | null>(null);
+  const [triageError, setTriageError] = useState<string | null>(null);
+
+  const gmailSyncTimer = useElapsedTimer();
+  const skipDeleteTimer = useElapsedTimer();
+
+  const inboxMovies = useMemo(
+    () =>
+      movies
+        .filter((m) => m.status === 'inbox')
+        .sort((a, b) => compareMovies(a, b, 'watched_desc')),
+    [movies]
+  );
+
   const loggedMovies = useMemo(
     () => movies.filter((m) => m.status !== 'inbox'),
     [movies]
   );
+
+  async function handleSyncGmail() {
+    setTriageError(null);
+    setTriageNotice(null);
+    try {
+      const res = await gmailSyncTimer.runWithTimer(() => syncGmailTickets());
+      if (res.added > 0) {
+        setTriageNotice(
+          `Gmail 取込完了: 新規 ${res.added} 件を鑑賞直後トリアージに追加しました（既処理スキップ ${res.skipped} 件）。`
+        );
+      } else {
+        setTriageNotice(
+          `Gmail 取込完了: 新しい映画チケットメールはありませんでした（走査 ${res.scanned} 件 / 既処理スキップ ${res.skipped} 件）。`
+        );
+      }
+    } catch (err) {
+      setTriageError(
+        err instanceof GasClientError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : 'Gmail チケット取込中にエラーが発生しました。'
+      );
+    }
+  }
+
+  async function handleConfirmSkipInbox(movie: Movie) {
+    setTriageError(null);
+    try {
+      await skipDeleteTimer.runWithTimer(() => removeMovie(movie.id));
+      setConfirmSkipInboxId(null);
+      setTriageNotice(`「${movie.title}」をトリアージからスキップ削除しました。`);
+    } catch (err) {
+      setTriageError(
+        err instanceof GasClientError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : 'スキップ削除中にエラーが発生しました。'
+      );
+    }
+  }
 
   const currentYear = getCurrentJstYear();
 
@@ -252,20 +311,36 @@ export function LogsView({ onOpenSettings, onEnableDemoMode }: LogsViewProps) {
 
           <div className="archive-masthead__actions">
             {isReadyToUse && (
-              <button
-                id="btn-sync-logs"
-                type="button"
-                className="btn btn--secondary"
-                disabled={isSyncing}
-                onClick={() => void refreshAll()}
-              >
-                <span>{isSyncing ? '同期中...' : '同期'}</span>
-                {isSyncing && (
-                  <span className="elapsed-badge" aria-live="polite">
-                    {syncElapsedFormatted}
-                  </span>
-                )}
-              </button>
+              <>
+                <button
+                  id="btn-sync-gmail-tickets"
+                  type="button"
+                  className="btn btn--secondary"
+                  disabled={gmailSyncTimer.isRunning || isSyncing}
+                  onClick={() => void handleSyncGmail()}
+                >
+                  <span>{gmailSyncTimer.isRunning ? 'Gmail取込中...' : 'Gmail取込'}</span>
+                  {gmailSyncTimer.isRunning && (
+                    <span className="elapsed-badge" aria-live="polite">
+                      {gmailSyncTimer.formattedElapsed}
+                    </span>
+                  )}
+                </button>
+                <button
+                  id="btn-sync-logs"
+                  type="button"
+                  className="btn btn--secondary"
+                  disabled={isSyncing}
+                  onClick={() => void refreshAll()}
+                >
+                  <span>{isSyncing ? '同期中...' : '同期'}</span>
+                  {isSyncing && (
+                    <span className="elapsed-badge" aria-live="polite">
+                      {syncElapsedFormatted}
+                    </span>
+                  )}
+                </button>
+              </>
             )}
             <button
               id="btn-open-create-movie"
@@ -301,6 +376,15 @@ export function LogsView({ onOpenSettings, onEnableDemoMode }: LogsViewProps) {
               <span className="editorial-summary-band__unit">本</span>
             </dd>
           </div>
+          {inboxMovies.length > 0 && (
+            <div className="editorial-summary-band__item">
+              <dt className="editorial-summary-band__label">要確認トリアージ</dt>
+              <dd className="editorial-summary-band__figure">
+                {inboxMovies.length}
+                <span className="editorial-summary-band__unit">件</span>
+              </dd>
+            </div>
+          )}
         </dl>
       </header>
 
@@ -322,7 +406,41 @@ export function LogsView({ onOpenSettings, onEnableDemoMode }: LogsViewProps) {
         </div>
       )}
 
-      {!isReadyToUse && loggedMovies.length === 0 ? (
+      {triageError && (
+        <div className="inline-feedback inline-feedback--error" role="alert">
+          <div className="feedback-row">
+            <span>
+              <strong>Gmail 取込 / トリアージエラー:</strong> {triageError}
+            </span>
+            <button
+              id="btn-dismiss-triage-error"
+              type="button"
+              className="tmdb-box__text-btn"
+              onClick={() => setTriageError(null)}
+            >
+              閉じる
+            </button>
+          </div>
+        </div>
+      )}
+
+      {triageNotice && (
+        <div className="inline-feedback inline-feedback--ok" role="status">
+          <div className="feedback-row">
+            <span>{triageNotice}</span>
+            <button
+              id="btn-dismiss-triage-notice"
+              type="button"
+              className="tmdb-box__text-btn"
+              onClick={() => setTriageNotice(null)}
+            >
+              閉じる
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!isReadyToUse && movies.length === 0 ? (
         <article className="editorial-card">
           <div className="editorial-card__header">
             <h2 className="editorial-card__title">バックエンド未接続</h2>
@@ -351,9 +469,130 @@ export function LogsView({ onOpenSettings, onEnableDemoMode }: LogsViewProps) {
           </div>
         </article>
       ) : (
-        <div className="archive-workspace">
-          {/* Desktop Sticky Left Index/Filter Rail (~240px) */}
-          <aside className="archive-rail" aria-label="検索・アーカイブ絞り込み">
+        <>
+          {inboxMovies.length > 0 && (
+            <section
+              className="triage-tray"
+              aria-labelledby="heading-triage-tray"
+            >
+              <header className="triage-tray__header">
+                <div>
+                  <div className="triage-tray__eyebrow">
+                    <span className="accent-dot" aria-hidden="true" />
+                    <span>POST-THEATER TRIAGE</span>
+                  </div>
+                  <h2 id="heading-triage-tray" className="triage-tray__title">
+                    鑑賞直後トリアージ（要確認 {inboxMovies.length}件）
+                  </h2>
+                </div>
+                <span className="triage-tray__hint">
+                  Gmail チケットから自動取込された候補です。評価と感想を添えて確定できます。
+                </span>
+              </header>
+
+              <div className="triage-tray__grid">
+                {inboxMovies.map((item) => {
+                  const formatChips = splitTagTokens(item.format_tags);
+                  const isConfirmingSkip = confirmSkipInboxId === item.id;
+
+                  return (
+                    <article key={item.id} className="triage-card">
+                      <div className="triage-card__body">
+                        <div className="movie-meta-strip">
+                          <span className="editorial-chip">Gmail取込</span>
+                          <span className="movie-meta-date">
+                            {formatWatchedDateLabel(item.watched_date)}
+                          </span>
+                          {item.venue_or_service && (
+                            <span className="movie-meta-venue">
+                              {item.venue_or_service}
+                            </span>
+                          )}
+                          {formatChips.map((chip) => (
+                            <span
+                              key={chip}
+                              className="editorial-chip editorial-chip--ink"
+                            >
+                              {chip}
+                            </span>
+                          ))}
+                        </div>
+
+                        <h3 className="triage-card__title">{item.title}</h3>
+                      </div>
+
+                      {isConfirmingSkip ? (
+                        <div
+                          className="confirm-strip confirm-strip--inline"
+                          role="alertdialog"
+                          aria-label="トリアージ削除確認"
+                        >
+                          <span className="confirm-strip__text">
+                            「{item.title}」をログに残さずスキップ削除しますか？
+                          </span>
+                          <div className="confirm-strip__actions">
+                            <button
+                              id={`btn-confirm-skip-inbox-${item.id}`}
+                              type="button"
+                              className="btn btn--danger btn--compact"
+                              disabled={skipDeleteTimer.isRunning}
+                              onClick={() => void handleConfirmSkipInbox(item)}
+                            >
+                              <span>
+                                {skipDeleteTimer.isRunning ? '削除中...' : 'スキップ削除する'}
+                              </span>
+                              {skipDeleteTimer.isRunning && (
+                                <span className="elapsed-badge">
+                                  {skipDeleteTimer.formattedElapsed}
+                                </span>
+                              )}
+                            </button>
+                            <button
+                              id={`btn-cancel-skip-inbox-${item.id}`}
+                              type="button"
+                              className="btn btn--secondary btn--compact"
+                              disabled={skipDeleteTimer.isRunning}
+                              onClick={() => setConfirmSkipInboxId(null)}
+                            >
+                              キャンセル
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="triage-card__actions">
+                          <button
+                            id={`btn-triage-confirm-${item.id}`}
+                            type="button"
+                            className="btn btn--secondary triage-card__confirm-btn"
+                            onClick={() => {
+                              setTriageNotice(null);
+                              setTriageError(null);
+                              setConfirmSkipInboxId(null);
+                              setEditingMovie(item);
+                            }}
+                          >
+                            感想を書いて確定
+                          </button>
+                          <button
+                            id={`btn-triage-skip-${item.id}`}
+                            type="button"
+                            className="btn btn--ghost btn--danger-text"
+                            onClick={() => setConfirmSkipInboxId(item.id)}
+                          >
+                            スキップ削除
+                          </button>
+                        </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          <div className="archive-workspace">
+            {/* Desktop Sticky Left Index/Filter Rail (~240px) */}
+            <aside className="archive-rail" aria-label="検索・アーカイブ絞り込み">
             <div className="archive-rail__block">
               <label htmlFor="desktop-logs-search" className="archive-rail__heading">
                 SEARCH
@@ -817,7 +1056,8 @@ export function LogsView({ onOpenSettings, onEnableDemoMode }: LogsViewProps) {
               </div>
             )}
           </div>
-        </div>
+          </div>
+        </>
       )}
 
       {selectedMovie && (
@@ -840,7 +1080,14 @@ export function LogsView({ onOpenSettings, onEnableDemoMode }: LogsViewProps) {
             setIsCreating(false);
             setEditingMovie(null);
           }}
-          onSaveMovie={saveMovie}
+          onSaveMovie={async (payload) => {
+            const wasInbox = editingMovie?.status === 'inbox';
+            const saved = await saveMovie(payload);
+            if (wasInbox) {
+              setTriageNotice(`「${saved.title}」を鑑賞ログとして確定しました。`);
+            }
+            return saved;
+          }}
         />
       )}
     </section>

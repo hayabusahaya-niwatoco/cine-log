@@ -2169,3 +2169,341 @@ textarea {
   }
 }
 
+/* ============================================================================
+   Step 2: Post-Theater Triage Tray, Quick Filters, Streaming & Tonight's Pick
+   ============================================================================ */
+
+/* Post-Theater Triage Tray (LogsView) */
+.triage-tray {
+  margin-bottom: var(--space-3);
+  padding: var(--space-2);
+  background-color: var(--bg-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+}
+
+.triage-tray__header {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: var(--space-1-5);
+  margin-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.triage-tray__eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.6875rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.triage-tray__title {
+  margin-top: 2px;
+  font-size: var(--text-base);
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.triage-tray__hint {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.triage-tray__grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--space-1-5);
+}
+
+.triage-card {
+  padding: var(--space-2);
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+}
+
+.triage-card__body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.triage-card__title {
+  font-size: var(--text-base);
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+
+.triage-card__actions {
+  margin-top: auto;
+  padding-top: var(--space-1);
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.triage-card__confirm-btn {
+  border-color: var(--border-ink);
+  font-weight: 600;
+}
+
+/* Watchlist Tonight's Pick AI Bar & Spotlight */
+.tonight-bar {
+  margin-bottom: var(--space-2);
+  padding: var(--space-2);
+  background-color: var(--bg-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+}
+
+.tonight-bar__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px var(--space-2);
+}
+
+.tonight-bar__eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.6875rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-primary);
+}
+
+.tonight-bar__caption {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.tonight-bar__controls {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--space-1);
+}
+
+.tonight-bar__btn {
+  border-color: var(--border-ink);
+  white-space: nowrap;
+}
+
+.tonight-spotlight {
+  margin-top: var(--space-0-5);
+  padding: var(--space-2);
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-ink);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.tonight-spotlight__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.tonight-spotlight__eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.6875rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-secondary);
+}
+
+.tonight-spotlight__title {
+  font-size: var(--text-xl);
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.tonight-spotlight__tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tonight-spotlight__reason {
+  padding-left: 12px;
+  border-left: 2px solid var(--border-ink);
+  font-size: var(--text-sm);
+  line-height: 1.65;
+  color: var(--text-primary);
+}
+
+.tonight-spotlight__actions {
+  margin-top: var(--space-0-5);
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+/* Watchlist 2-Tap Quick Filter Panel */
+.quick-filter-panel {
+  margin-bottom: var(--space-2);
+  padding: var(--space-2);
+  background-color: var(--bg-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+}
+
+.quick-filter-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.quick-filter-group__label {
+  font-size: 0.6875rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.quick-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Watchlist Card Streaming Badges & Verified Sources */
+.streaming-strip {
+  margin-top: 2px;
+  padding: 8px 10px;
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.streaming-strip__chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.streaming-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-primary);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.streaming-chip--flatrate {
+  border-color: var(--status-ok-border);
+  background-color: var(--status-ok-bg);
+  color: var(--status-ok-text);
+  font-weight: 600;
+}
+
+.streaming-chip--rent {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.streaming-strip__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: 0.6875rem;
+  color: var(--text-secondary);
+}
+
+.streaming-strip__note {
+  color: var(--text-secondary);
+}
+
+.streaming-strip__checked {
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+.streaming-source-link {
+  color: var(--text-primary);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.streaming-source-link:hover {
+  color: var(--accent-primary);
+}
+
+@media (min-width: 768px) {
+  .triage-tray {
+    padding: var(--space-3);
+  }
+
+  .triage-tray__header {
+    flex-direction: row;
+    align-items: baseline;
+    justify-content: space-between;
+  }
+
+  .triage-tray__grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .tonight-bar {
+    padding: var(--space-2) var(--space-3);
+  }
+
+  .tonight-bar__controls {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+
+  .quick-filter-panel {
+    padding: var(--space-2) var(--space-3);
+  }
+
+  .quick-filter-group {
+    flex-direction: row;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .quick-filter-group__label {
+    min-width: 64px;
+    flex-shrink: 0;
+  }
+}
+
+

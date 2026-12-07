@@ -1,10 +1,10 @@
 import { isUnknownWatchedDate } from '../types/models';
 
 /**
- * Validates external image URLs strictly to `http:` or `https:` schemes
+ * Validates external URLs strictly to `http:` or `https:` schemes
  * to block `javascript:`, `data:`, or malformed protocol payloads.
  */
-export function sanitizePosterUrl(rawUrl: string | undefined | null): string {
+export function sanitizeExternalUrl(rawUrl: string | undefined | null): string {
   if (!rawUrl) {
     return '';
   }
@@ -21,6 +21,13 @@ export function sanitizePosterUrl(rawUrl: string | undefined | null): string {
   } catch {
     return '';
   }
+}
+
+/**
+ * Validates external image URLs strictly to `http:` or `https:` schemes.
+ */
+export function sanitizePosterUrl(rawUrl: string | undefined | null): string {
+  return sanitizeExternalUrl(rawUrl);
 }
 
 /**
@@ -125,4 +132,37 @@ export function splitTagTokens(raw: string): string[] {
     }
   }
   return out;
+}
+
+/**
+ * Formats an ISO timestamp into a concise JST label (e.g. `12.05 21:30`).
+ */
+export function formatCheckedAtLabel(isoStr: string | undefined | null): string {
+  if (!isoStr) {
+    return '';
+  }
+  const ms = Date.parse(isoStr);
+  if (Number.isNaN(ms)) {
+    return '';
+  }
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Tokyo',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).formatToParts(new Date(ms));
+    const mo = parts.find((p) => p.type === 'month')?.value ?? '';
+    const d = parts.find((p) => p.type === 'day')?.value ?? '';
+    const h = parts.find((p) => p.type === 'hour')?.value ?? '';
+    const mi = parts.find((p) => p.type === 'minute')?.value ?? '';
+    if (mo && d && h && mi) {
+      return `${mo}.${d} ${h}:${mi}`;
+    }
+  } catch {
+    // Fallback below
+  }
+  return isoStr.slice(5, 16).replace('T', ' ');
 }
