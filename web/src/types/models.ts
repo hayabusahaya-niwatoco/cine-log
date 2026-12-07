@@ -96,7 +96,7 @@ export interface ConnectionSettings {
 }
 
 /**
- * GAS Web API action names (Step 0 Foundation).
+ * GAS Web API action names (Step 0–1).
  */
 export type GasAction =
   | 'ping'
@@ -105,7 +105,31 @@ export type GasAction =
   | 'delete_movie'
   | 'upsert_watchlist'
   | 'delete_watchlist'
-  | 'move_watchlist_to_movie';
+  | 'move_watchlist_to_movie'
+  | 'search_tmdb'
+  | 'get_tmdb_detail';
+
+export interface TmdbSearchCandidate {
+  tmdb_id: string;
+  title: string;
+  original_title: string;
+  release_date: string;
+  poster_url: string;
+  overview: string;
+}
+
+export interface TmdbMovieDetail {
+  tmdb_id: string;
+  title: string;
+  original_title: string;
+  release_date: string;
+  poster_url: string;
+  director: string;
+  cast: string;
+  genres: string;
+  runtime_min: string;
+  overview: string;
+}
 
 export interface SheetStatus {
   exists: boolean;
@@ -167,6 +191,18 @@ export interface MoveWatchlistToMovieResponse {
   ok: true;
   movie: Movie;
   deleted_watchlist_id: string;
+  server_time: string;
+}
+
+export interface SearchTmdbResponse {
+  ok: true;
+  results: TmdbSearchCandidate[];
+  server_time: string;
+}
+
+export interface GetTmdbDetailResponse {
+  ok: true;
+  detail: TmdbMovieDetail;
   server_time: string;
 }
 

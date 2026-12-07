@@ -257,8 +257,33 @@ function createGasHarness(initialProps = {}) {
         }
         throw new Error(`Unsupported format in mock: ${format}`);
       }
+    },
+    UrlFetchApp: {
+      fetch(url, params = {}) {
+        fetchCalls.push({ url, params });
+        if (!urlFetchHandler) {
+          throw new Error('Unexpected UrlFetchApp.fetch call without mock handler');
+        }
+        const mockRes = urlFetchHandler(url, params);
+        const status = mockRes.status ?? 200;
+        const bodyText =
+          typeof mockRes.body === 'string'
+            ? mockRes.body
+            : JSON.stringify(mockRes.body ?? {});
+        return {
+          getResponseCode() {
+            return status;
+          },
+          getContentText() {
+            return bodyText;
+          }
+        };
+      }
     }
   };
+
+  let urlFetchHandler = null;
+  const fetchCalls = [];
 
   vm.createContext(sandbox);
   vm.runInContext(CODE_GS_SOURCE, sandbox, { filename: 'Code.gs' });
@@ -280,6 +305,10 @@ function createGasHarness(initialProps = {}) {
     externalSpreadsheets,
     scriptProps,
     postJson,
+    fetchCalls,
+    setUrlFetchHandler(fn) {
+      urlFetchHandler = fn;
+    },
     getLockStats() {
       return { lockAcquireCount, lockReleaseCount, lockHeld };
     }
@@ -645,4 +674,202 @@ test('migrateFromLegacySheet handles row-3 headers, IMAX, unknown dates, Date ob
   const allAfterReRun = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
   assert.equal(allAfterReRun.movies.length, 5);
   assert.equal(allAfterReRun.watchlist.length, 3);
+});
+
+test('search_tmdb uses v3 api_key query param, supports optional year, and caps results at top 8', () => {
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    TMDB_API_KEY: 'mock-v3-api-key-123'
+  });
+
+  harness.setUrlFetchHandler(() => ({
+    status: 200,
+    body: {
+      results: Array.from({ length: 10 }, (_, idx) => ({
+        id: 9000 + idx,
+        title: idx === 0 ? 'PERFECT DAYS' : `候補作品 ${idx + 1}`,
+        original_title: idx === 0 ? 'Perfect Days' : `Candidate ${idx + 1}`,
+        release_date: idx === 0 ? '2023-12-22' : '2024-01-01',
+        poster_path: idx === 1 ? null : `/poster_${idx + 1}.jpg`,
+        overview: `あらすじ ${idx + 1}`
+      }))
+    }
+  }));
+
+  const res = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'search_tmdb',
+    payload: {
+      query: 'PERFECT DAYS',
+      year: '2023'
+    }
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.results.length, 8);
+  assert.deepEqual(res.results[0], {
+    tmdb_id: '9000',
+    title: 'PERFECT DAYS',
+    original_title: 'Perfect Days',
+    release_date: '2023-12-22',
+    poster_url: 'https://image.tmdb.org/t/p/w500/poster_1.jpg',
+    overview: 'あらすじ 1'
+  });
+  // Null poster_path maps to empty string
+  assert.equal(res.results[1].poster_url, '');
+
+  assert.equal(harness.fetchCalls.length, 1);
+  const calledUrl = new URL(harness.fetchCalls[0].url);
+  assert.equal(calledUrl.origin + calledUrl.pathname, 'https://api.themoviedb.org/3/search/movie');
+  assert.equal(calledUrl.searchParams.get('api_key'), 'mock-v3-api-key-123');
+  assert.equal(calledUrl.searchParams.get('query'), 'PERFECT DAYS');
+  assert.equal(calledUrl.searchParams.get('language'), 'ja-JP');
+  assert.equal(calledUrl.searchParams.get('include_adult'), 'false');
+  assert.equal(calledUrl.searchParams.get('year'), '2023');
+  assert.equal(harness.fetchCalls[0].params.headers.Authorization, undefined);
+});
+
+test('get_tmdb_detail auto-detects v4 eyJ Bearer token and formats director, top-3 cast, genres, and runtime', () => {
+  const jwtToken = 'eyJhbGciOiJIUzI1NiJ9.mockpayload.mocksig';
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    TMDB_API_KEY: jwtToken
+  });
+
+  harness.setUrlFetchHandler(() => ({
+    status: 200,
+    body: {
+      id: 545611,
+      title: 'エブリシング・エブリウェア・オール・アット・ワンス',
+      original_title: 'Everything Everywhere All at Once',
+      release_date: '2023-03-03',
+      poster_path: '/eeaaO.jpg',
+      runtime: 139,
+      overview: 'マルチバースを駆け巡るアクションドラマ。',
+      genres: [
+        { id: 28, name: 'アクション' },
+        { id: 12, name: 'アドベンチャー' },
+        { id: 878, name: 'SF' }
+      ],
+      credits: {
+        crew: [
+          { job: 'Producer', name: 'アンソニー・ルッソ' },
+          { job: 'Director', name: 'ダニエル・クワン' },
+          { job: 'Director', name: 'ダニエル・シャイナート' },
+          { job: 'Director', name: 'ダニエル・クワン' } // duplicate should be deduplicated
+        ],
+        cast: [
+          { name: 'ステファニー・スー', order: 2 },
+          { name: 'ミシェル・ヨー', order: 0 },
+          { name: 'ジェイミー・リー・カーティス', order: 3 },
+          { name: 'キー・ホイ・クァン', order: 1 }
+        ]
+      }
+    }
+  }));
+
+  const res = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'get_tmdb_detail',
+    payload: { tmdb_id: '545611' }
+  });
+
+  assert.equal(res.ok, true);
+  assert.deepEqual(res.detail, {
+    tmdb_id: '545611',
+    title: 'エブリシング・エブリウェア・オール・アット・ワンス',
+    original_title: 'Everything Everywhere All at Once',
+    release_date: '2023-03-03',
+    poster_url: 'https://image.tmdb.org/t/p/w500/eeaaO.jpg',
+    director: 'ダニエル・クワン、ダニエル・シャイナート',
+    cast: 'ミシェル・ヨー、キー・ホイ・クァン、ステファニー・スー',
+    genres: 'アクション,アドベンチャー,SF',
+    runtime_min: '139',
+    overview: 'マルチバースを駆け巡るアクションドラマ。'
+  });
+
+  assert.equal(harness.fetchCalls.length, 1);
+  const calledUrl = new URL(harness.fetchCalls[0].url);
+  assert.equal(calledUrl.origin + calledUrl.pathname, 'https://api.themoviedb.org/3/movie/545611');
+  assert.equal(calledUrl.searchParams.get('api_key'), null);
+  assert.equal(calledUrl.searchParams.get('language'), 'ja-JP');
+  assert.equal(calledUrl.searchParams.get('append_to_response'), 'credits');
+  assert.equal(harness.fetchCalls[0].params.headers.Authorization, `Bearer ${jwtToken}`);
+});
+
+test('TMDb endpoints handle missing TMDB_API_KEY, invalid inputs, and upstream HTTP errors safely without leaking secrets', () => {
+  const noKeyHarness = createGasHarness({
+    API_PASSCODE: 'secret-pass'
+  });
+
+  const missingSearch = noKeyHarness.postJson({
+    passcode: 'secret-pass',
+    action: 'search_tmdb',
+    payload: { query: '怪物' }
+  });
+  assert.equal(missingSearch.ok, false);
+  assert.equal(missingSearch.error, 'MISSING_TMDB_API_KEY');
+
+  const missingDetail = noKeyHarness.postJson({
+    passcode: 'secret-pass',
+    action: 'get_tmdb_detail',
+    payload: { tmdb_id: '12345' }
+  });
+  assert.equal(missingDetail.ok, false);
+  assert.equal(missingDetail.error, 'MISSING_TMDB_API_KEY');
+
+  const secretKey = 'super-secret-tmdb-key-xyz';
+  const errHarness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    TMDB_API_KEY: secretKey
+  });
+
+  // Validation checks
+  const emptyQuery = errHarness.postJson({
+    passcode: 'secret-pass',
+    action: 'search_tmdb',
+    payload: { query: '   ' }
+  });
+  assert.equal(emptyQuery.ok, false);
+  assert.equal(emptyQuery.error, 'VALIDATION_ERROR');
+
+  const badId = errHarness.postJson({
+    passcode: 'secret-pass',
+    action: 'get_tmdb_detail',
+    payload: { tmdb_id: '../etc/passwd' }
+  });
+  assert.equal(badId.ok, false);
+  assert.equal(badId.error, 'VALIDATION_ERROR');
+
+  // HTTP 401 error from TMDb
+  errHarness.setUrlFetchHandler(() => ({
+    status: 401,
+    body: {
+      status_code: 7,
+      status_message: `Invalid API key: ${secretKey}`
+    }
+  }));
+
+  const http401 = errHarness.postJson({
+    passcode: 'secret-pass',
+    action: 'search_tmdb',
+    payload: { query: '怪物' }
+  });
+  assert.equal(http401.ok, false);
+  assert.equal(http401.error, 'TMDB_API_ERROR');
+  assert.match(http401.message, /HTTP 401/);
+  assert.ok(!http401.message.includes(secretKey), 'Error message must never leak TMDB_API_KEY');
+
+  // Network exception from UrlFetchApp
+  errHarness.setUrlFetchHandler((url) => {
+    throw new Error(`DNS lookup failed for ${url}`);
+  });
+  const netFailure = errHarness.postJson({
+    passcode: 'secret-pass',
+    action: 'get_tmdb_detail',
+    payload: { tmdb_id: '550' }
+  });
+  assert.equal(netFailure.ok, false);
+  assert.equal(netFailure.error, 'TMDB_NETWORK_ERROR');
+  assert.ok(!netFailure.message.includes(secretKey), 'Network error must never leak TMDB_API_KEY');
 });
