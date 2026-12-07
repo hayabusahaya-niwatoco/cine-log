@@ -95,3 +95,27 @@ Step 2 で追加された `sync_gmail_tickets` / `syncGmailTicketsTrigger` は G
      - **時刻を選択**: 任意の深夜〜早朝帯（例: `午前 2 時～ 3 時`）
 4. **Web アプリを「新バージョン」として再デプロイ**:
    - PWA 上の **`Gmail取込`** / **`配信確認`** / **`今夜の1本をAIに聞く`** ボタンから呼び出せるよう、必ず **「デプロイ」→「デプロイを管理」→ 鉛筆アイコン →「新バージョン」** で再デプロイしてください。
+
+---
+
+## 7. Step 4: ミニマル幾何学 SVG ポスター用 Drive フォルダと権限承認
+
+Step 4 で追加された `generate_svg_poster` / `get_svg_poster` / `delete_svg_poster` は、スプレッドシートを軽量に保つため、生成した SVG ファイルを Google Drive の専用フォルダに保存し、`movies` シートには `svg_poster_file_id` のみを記録します。
+
+1. **Google Drive に `svg-posters` フォルダを作成**:
+   - Google Drive の `cine-log/` フォルダ内に新規フォルダを作成し、名前を **`svg-posters`** にします。
+   - 作成した `svg-posters` フォルダを開き、ブラウザのアドレスバーにあるフォルダ ID（`https://drive.google.com/drive/folders/<ここ>` の部分）をコピーします。
+   - ※ フォルダの共有設定は**非公開（自分のみ）**のままで問題ありません（PWA は GAS 経由・パスコード保護かつ所有権検証付きで SVG を取得します）。
+2. **スクリプトプロパティに `SVG_FOLDER_ID` を登録**:
+   - Apps Script エディタの **「プロジェクトの設定」（歯車アイコン）→「スクリプト プロパティ」** を開き、以下を追加して保存します：
+     - プロパティ: `SVG_FOLDER_ID`
+     - 値: 手順 1 でコピーした `svg-posters` のフォルダ ID
+   - 併せて `GEMINI_API_KEY` が設定されていることも確認してください（任意で `GEMINI_DEEP_MODEL` を指定可能、未設定時は `gemini-4-hydrogen` を使用）。
+3. **初回 Google Drive スコープ承認（手動実行）**:
+   - `gas/Code.gs` を最新コードへ貼り付けて保存した後、エディタ上部の関数選択ドロップダウンから **`verifySvgFolderAccess`** を選択し、**「実行」** をクリックします。
+   - 権限承認ダイアログが表示されたら、自分の Google アカウントで Google Drive アクセス権限を許可します。
+   - 実行ログに `{ ok: true, folder_id: '...', folder_name: 'svg-posters' }` が出力されれば準備完了です。
+4. **Web アプリを「新バージョン」として再デプロイ**:
+   - 新たに追加された Drive スコープと Step 4 アクションを反映するため、必ず **「デプロイ」→「デプロイを管理」→ 鉛筆アイコン → バージョン「新バージョン」→「デプロイ」** を実行してください。
+   - その後、PWA の **「設定」タブ →「接続テスト (Ping)」** を実行し、`SVG_FOLDER_ID` が **「設定済み」** と表示されることを確認します。
+

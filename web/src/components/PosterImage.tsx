@@ -1,36 +1,60 @@
 import { useEffect, useState } from 'react';
+import { useSafeSvgBlobUrl } from '../utils/svgSafety';
 import { formatReleaseYear, sanitizePosterUrl } from '../utils/urlSafety';
 
 interface PosterImageProps {
   posterUrl: string;
   title: string;
   releaseDate?: string;
+  svgMarkup?: string | null;
+  preferSvg?: boolean;
   className?: string;
   compact?: boolean;
 }
 
 /**
- * 2:3 movie poster with strict http/https URL validation and an editorial
- * typographic fallback frame when `poster_url` is empty or fails to load.
+ * 2:3 movie poster supporting:
+ * 1. Safe minimalist geometric SVG posters rendered via Blob URL `<img>` (never `dangerouslySetInnerHTML`)
+ * 2. Strict http/https TMDb poster URLs
+ * 3. Editorial typographic fallback frame when neither is available or image loading fails
  */
 export function PosterImage({
   posterUrl,
   title,
   releaseDate = '',
+  svgMarkup = null,
+  preferSvg = true,
   className = '',
   compact = false
 }: PosterImageProps) {
   const safeUrl = sanitizePosterUrl(posterUrl);
-  const [hasError, setHasError] = useState(false);
+  const svgBlobUrl = useSafeSvgBlobUrl(svgMarkup);
+  const [hasImgError, setHasImgError] = useState(false);
 
   useEffect(() => {
-    setHasError(false);
+    setHasImgError(false);
   }, [safeUrl]);
 
   const yearLabel = formatReleaseYear(releaseDate);
   const displayTitle = title.trim() || 'UNTITLED';
 
-  if (safeUrl && !hasError) {
+  const canRenderRemote = Boolean(safeUrl && !hasImgError);
+  const shouldRenderSvg = Boolean(svgBlobUrl && (preferSvg || !canRenderRemote));
+
+  if (shouldRenderSvg && svgBlobUrl) {
+    return (
+      <div className={`poster-frame poster-frame--svg ${className}`.trim()}>
+        <img
+          src={svgBlobUrl}
+          alt={`${displayTitle} のオリジナル幾何学ポスター`}
+          className="poster-frame__img poster-frame__img--svg"
+          decoding="async"
+        />
+      </div>
+    );
+  }
+
+  if (canRenderRemote && safeUrl) {
     return (
       <div className={`poster-frame ${className}`.trim()}>
         <img
@@ -40,7 +64,7 @@ export function PosterImage({
           loading="lazy"
           decoding="async"
           referrerPolicy="no-referrer"
-          onError={() => setHasError(true)}
+          onError={() => setHasImgError(true)}
         />
       </div>
     );

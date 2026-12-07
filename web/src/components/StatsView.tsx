@@ -64,6 +64,7 @@ export function StatsView({
   const {
     isReadyToUse,
     movies,
+    svgPosters,
     viewingProfile,
     isSyncing,
     syncElapsedFormatted,
@@ -713,6 +714,11 @@ export function StatsView({
                               posterUrl={movie.poster_url}
                               title={movie.title}
                               releaseDate={movie.release_date}
+                              svgMarkup={
+                                movie.svg_poster_file_id
+                                  ? svgPosters[movie.svg_poster_file_id] ?? null
+                                  : null
+                              }
                               compact
                             />
                           </div>
@@ -819,6 +825,11 @@ export function StatsView({
                           posterUrl={movie.poster_url}
                           title={movie.title}
                           releaseDate={movie.release_date}
+                          svgMarkup={
+                            movie.svg_poster_file_id
+                              ? svgPosters[movie.svg_poster_file_id] ?? null
+                              : null
+                          }
                           compact
                         />
                       </div>
