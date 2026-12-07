@@ -96,7 +96,7 @@ export interface ConnectionSettings {
 }
 
 /**
- * GAS Web API action names (Step 0–2).
+ * GAS Web API action names (Step 0–3).
  */
 export type GasAction =
   | 'ping'
@@ -110,7 +110,12 @@ export type GasAction =
   | 'get_tmdb_detail'
   | 'sync_gmail_tickets'
   | 'check_streaming'
-  | 'ai_tonight_pick';
+  | 'ai_tonight_pick'
+  | 'ai_recommend'
+  | 'dismiss_recommendation'
+  | 'delete_dismissed'
+  | 'ai_viewing_profile'
+  | 'batch_update_ranks';
 
 export interface StreamingSource {
   title: string;
@@ -167,6 +172,81 @@ export interface TonightPickRecommendation {
 export interface TonightPickResult {
   ok: true;
   pick: TonightPickRecommendation;
+  server_time: string;
+}
+
+export interface AiRecommendationItem {
+  title: string;
+  original_title: string;
+  release_year: string;
+  director: string;
+  reason: string;
+  match_tags: string[];
+  similar_to: string;
+}
+
+export interface AiRecommendationsCache {
+  recommendations: AiRecommendationItem[];
+  generated_at: string;
+  focus_prompt: string;
+}
+
+export interface AiRecommendParams {
+  focus_prompt?: string;
+}
+
+export interface AiRecommendResponse {
+  ok: true;
+  recommendations: AiRecommendationItem[];
+  generated_at: string;
+  focus_prompt: string;
+  server_time: string;
+}
+
+export interface DismissRecommendationParams {
+  tmdb_id?: string;
+  title: string;
+  reason?: string;
+}
+
+export interface DismissRecommendationResponse {
+  ok: true;
+  item: AiDismissedItem;
+  already_dismissed: boolean;
+  server_time: string;
+}
+
+export interface AiViewingProfile {
+  scope_year: string;
+  headline: string;
+  summary: string;
+  favorite_themes: string[];
+  style_tendency: string;
+  blind_spot_suggestion: string;
+  analyzed_at: string;
+  movie_count: number;
+}
+
+export interface AiViewingProfileParams {
+  year?: string;
+}
+
+export interface AiViewingProfileResponse {
+  ok: true;
+  profile: AiViewingProfile;
+  server_time: string;
+}
+
+export interface BatchRankUpdateItem {
+  id: string;
+  year_best_rank: string;
+}
+
+export interface BatchUpdateRanksResponse {
+  ok: true;
+  updated_movies: Movie[];
+  updated_count: number;
+  not_found_ids: string[];
   server_time: string;
 }
 
@@ -345,6 +425,106 @@ export function parseStreamingJpJson(rawJson: string | undefined | null): Stream
       buy: cleanStringList(parsed.buy),
       note: typeof parsed.note === 'string' ? parsed.note.trim() : '',
       sources: cleanSources
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Safely parses `settings_cache.ai_last_recommendations` into `AiRecommendationsCache`.
+ */
+export function parseAiRecommendationsCache(
+  settingsCache: SettingsCacheItem[]
+): AiRecommendationsCache | null {
+  const entry = settingsCache.find((c) => c.key === 'ai_last_recommendations');
+  if (!entry || !entry.value_json.trim()) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(entry.value_json) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.recommendations)) {
+      return null;
+    }
+    const recommendations: AiRecommendationItem[] = parsed.recommendations
+      .filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === 'object')
+      .map((r) => ({
+        title: typeof r.title === 'string' ? r.title.trim() : '',
+        original_title: typeof r.original_title === 'string' ? r.original_title.trim() : '',
+        release_year:
+          typeof r.release_year === 'string' || typeof r.release_year === 'number'
+            ? String(r.release_year).trim()
+            : '',
+        director: typeof r.director === 'string' ? r.director.trim() : '',
+        reason: typeof r.reason === 'string' ? r.reason.trim() : '',
+        match_tags: Array.isArray(r.match_tags)
+          ? r.match_tags
+              .filter((t): t is string => typeof t === 'string')
+              .map((t) => t.trim())
+              .filter(Boolean)
+          : [],
+        similar_to: typeof r.similar_to === 'string' ? r.similar_to.trim() : ''
+      }))
+      .filter((r) => Boolean(r.title));
+
+    return {
+      recommendations,
+      generated_at:
+        typeof parsed.generated_at === 'string' ? parsed.generated_at : entry.updated_at,
+      focus_prompt: typeof parsed.focus_prompt === 'string' ? parsed.focus_prompt.trim() : ''
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Safely parses `settings_cache.ai_viewing_profile` into `AiViewingProfile`.
+ */
+export function parseAiViewingProfile(
+  settingsCache: SettingsCacheItem[]
+): AiViewingProfile | null {
+  const entry = settingsCache.find((c) => c.key === 'ai_viewing_profile');
+  if (!entry || !entry.value_json.trim()) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(entry.value_json) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') {
+      return null;
+    }
+    const headline = typeof parsed.headline === 'string' ? parsed.headline.trim() : '';
+    const summary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';
+    if (!headline && !summary) {
+      return null;
+    }
+    const movieCountNum =
+      typeof parsed.movie_count === 'number'
+        ? parsed.movie_count
+        : Number.parseInt(String(parsed.movie_count ?? '0'), 10);
+
+    return {
+      scope_year:
+        typeof parsed.scope_year === 'string' && parsed.scope_year.trim()
+          ? parsed.scope_year.trim()
+          : 'all',
+      headline,
+      summary,
+      favorite_themes: Array.isArray(parsed.favorite_themes)
+        ? parsed.favorite_themes
+            .filter((t): t is string => typeof t === 'string')
+            .map((t) => t.trim())
+            .filter(Boolean)
+        : [],
+      style_tendency:
+        typeof parsed.style_tendency === 'string' ? parsed.style_tendency.trim() : '',
+      blind_spot_suggestion:
+        typeof parsed.blind_spot_suggestion === 'string'
+          ? parsed.blind_spot_suggestion.trim()
+          : '',
+      analyzed_at:
+        typeof parsed.analyzed_at === 'string' ? parsed.analyzed_at : entry.updated_at,
+      movie_count: Number.isNaN(movieCountNum) ? 0 : movieCountNum
     };
   } catch {
     return null;

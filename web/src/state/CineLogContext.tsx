@@ -9,10 +9,15 @@ import {
 } from 'react';
 import type { ReactNode } from 'react';
 import {
+  aiRecommend as callAiRecommend,
   aiTonightPick as callAiTonightPick,
+  aiViewingProfile as callAiViewingProfile,
+  batchUpdateRanks as callBatchUpdateRanks,
   checkStreaming as callCheckStreaming,
+  deleteDismissed as callDeleteDismissed,
   deleteMovie,
   deleteWatchlist,
+  dismissRecommendation as callDismissRecommendation,
   GasClientError,
   listAll,
   loadDemoDataset,
@@ -24,41 +29,69 @@ import {
 } from '../api/gasClient';
 import { useElapsedTimer } from '../hooks/useElapsedTimer';
 import type {
+  AiDismissedItem,
+  AiRecommendationsCache,
+  AiRecommendParams,
+  AiRecommendResponse,
+  AiViewingProfile,
+  AiViewingProfileParams,
+  AiViewingProfileResponse,
+  BatchRankUpdateItem,
+  BatchUpdateRanksResponse,
   CheckStreamingParams,
   CheckStreamingResult,
   ConnectionSettings,
+  DismissRecommendationParams,
+  DismissRecommendationResponse,
   GmailSyncResult,
   Movie,
+  SettingsCacheItem,
   TonightPickParams,
   TonightPickResult,
   WatchlistItem
 } from '../types/models';
+import {
+  parseAiRecommendationsCache,
+  parseAiViewingProfile
+} from '../types/models';
+import { normalizeTitleKey } from '../utils/urlSafety';
 
 const LIVE_CACHE_KEY = 'cine_log_v2_live_cache_v1';
 
 interface LiveCachePayload {
   movies: Movie[];
   watchlist: WatchlistItem[];
+  aiDismissed: AiDismissedItem[];
+  settingsCache: SettingsCacheItem[];
   lastSyncedAt: string | null;
 }
 
 function readLiveCache(): LiveCachePayload {
+  const empty: LiveCachePayload = {
+    movies: [],
+    watchlist: [],
+    aiDismissed: [],
+    settingsCache: [],
+    lastSyncedAt: null
+  };
   if (typeof window === 'undefined') {
-    return { movies: [], watchlist: [], lastSyncedAt: null };
+    return empty;
   }
   try {
     const raw = window.localStorage.getItem(LIVE_CACHE_KEY);
     if (!raw) {
-      return { movies: [], watchlist: [], lastSyncedAt: null };
+      return empty;
     }
     const parsed = JSON.parse(raw) as Partial<LiveCachePayload>;
     return {
       movies: Array.isArray(parsed.movies) ? parsed.movies : [],
       watchlist: Array.isArray(parsed.watchlist) ? parsed.watchlist : [],
+      aiDismissed: Array.isArray(parsed.aiDismissed) ? parsed.aiDismissed : [],
+      settingsCache: Array.isArray(parsed.settingsCache) ? parsed.settingsCache : [],
       lastSyncedAt: typeof parsed.lastSyncedAt === 'string' ? parsed.lastSyncedAt : null
     };
   } catch {
-    return { movies: [], watchlist: [], lastSyncedAt: null };
+    return empty;
   }
 }
 
@@ -73,12 +106,33 @@ function writeLiveCache(payload: LiveCachePayload): void {
   }
 }
 
+function upsertSettingsCacheArray(
+  prev: SettingsCacheItem[],
+  key: string,
+  valueObj: unknown,
+  updatedAt: string
+): SettingsCacheItem[] {
+  const nextEntry: SettingsCacheItem = {
+    key,
+    value_json: JSON.stringify(valueObj),
+    updated_at: updatedAt
+  };
+  const exists = prev.some((c) => c.key === key);
+  return exists
+    ? prev.map((c) => (c.key === key ? nextEntry : c))
+    : [...prev, nextEntry];
+}
+
 export interface CineLogStoreValue {
   settings: ConnectionSettings;
   isConfigured: boolean;
   isReadyToUse: boolean;
   movies: Movie[];
   watchlist: WatchlistItem[];
+  aiDismissed: AiDismissedItem[];
+  settingsCache: SettingsCacheItem[];
+  lastRecommendations: AiRecommendationsCache | null;
+  viewingProfile: AiViewingProfile | null;
   lastSyncedAt: string | null;
   isSyncing: boolean;
   syncElapsedFormatted: string;
@@ -98,6 +152,13 @@ export interface CineLogStoreValue {
   syncGmailTickets: () => Promise<GmailSyncResult>;
   checkStreaming: (params: CheckStreamingParams) => Promise<CheckStreamingResult>;
   aiTonightPick: (params?: TonightPickParams) => Promise<TonightPickResult>;
+  aiRecommend: (params?: AiRecommendParams) => Promise<AiRecommendResponse>;
+  dismissRecommendation: (
+    params: DismissRecommendationParams
+  ) => Promise<DismissRecommendationResponse>;
+  deleteDismissed: (id: string) => Promise<void>;
+  aiViewingProfile: (params?: AiViewingProfileParams) => Promise<AiViewingProfileResponse>;
+  batchUpdateRanks: (updates: BatchRankUpdateItem[]) => Promise<BatchUpdateRanksResponse>;
   resetDemoData: () => void;
 }
 
@@ -115,6 +176,8 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
       return {
         movies: demo.movies,
         watchlist: demo.watchlist,
+        aiDismissed: demo.aiDismissed,
+        settingsCache: demo.settingsCache,
         lastSyncedAt: null as string | null
       };
     }
@@ -125,6 +188,10 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
 
   const [movies, setMovies] = useState<Movie[]>(initialData.movies);
   const [watchlist, setWatchlist] = useState<WatchlistItem[]>(initialData.watchlist);
+  const [aiDismissed, setAiDismissed] = useState<AiDismissedItem[]>(initialData.aiDismissed);
+  const [settingsCache, setSettingsCache] = useState<SettingsCacheItem[]>(
+    initialData.settingsCache
+  );
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(initialData.lastSyncedAt);
   const [syncError, setSyncError] = useState<string | null>(null);
 
@@ -135,16 +202,38 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
   moviesRef.current = movies;
   const watchlistRef = useRef(watchlist);
   watchlistRef.current = watchlist;
+  const aiDismissedRef = useRef(aiDismissed);
+  aiDismissedRef.current = aiDismissed;
+  const settingsCacheRef = useRef(settingsCache);
+  settingsCacheRef.current = settingsCache;
 
   const isConfigured = Boolean(settings.gasUrl && settings.passcode);
   const isReadyToUse = settings.demoMode || isConfigured;
 
+  const lastRecommendations = useMemo(
+    () => parseAiRecommendationsCache(settingsCache),
+    [settingsCache]
+  );
+
+  const viewingProfile = useMemo(
+    () => parseAiViewingProfile(settingsCache),
+    [settingsCache]
+  );
+
   const persistIfLive = useCallback(
-    (nextMovies: Movie[], nextWatchlist: WatchlistItem[], nextSyncedAt: string | null) => {
+    (
+      nextMovies: Movie[],
+      nextWatchlist: WatchlistItem[],
+      nextDismissed: AiDismissedItem[],
+      nextCache: SettingsCacheItem[],
+      nextSyncedAt: string | null
+    ) => {
       if (!settingsRef.current.demoMode) {
         writeLiveCache({
           movies: nextMovies,
           watchlist: nextWatchlist,
+          aiDismissed: nextDismissed,
+          settingsCache: nextCache,
           lastSyncedAt: nextSyncedAt
         });
       }
@@ -165,13 +254,25 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
       if (settingsRef.current.demoMode !== current.demoMode) {
         return;
       }
+      const nextDismissed = Array.isArray(res.ai_dismissed) ? res.ai_dismissed : [];
+      const nextCache = Array.isArray(res.settings_cache) ? res.settings_cache : [];
+
+      moviesRef.current = res.movies;
+      watchlistRef.current = res.watchlist;
+      aiDismissedRef.current = nextDismissed;
+      settingsCacheRef.current = nextCache;
+
       setMovies(res.movies);
       setWatchlist(res.watchlist);
+      setAiDismissed(nextDismissed);
+      setSettingsCache(nextCache);
       setLastSyncedAt(res.server_time);
       if (!current.demoMode) {
         writeLiveCache({
           movies: res.movies,
           watchlist: res.watchlist,
+          aiDismissed: nextDismissed,
+          settingsCache: nextCache,
           lastSyncedAt: res.server_time
         });
       }
@@ -191,15 +292,27 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
     setSyncError(null);
     if (settings.demoMode) {
       const demo = loadDemoDataset();
+      moviesRef.current = demo.movies;
+      watchlistRef.current = demo.watchlist;
+      aiDismissedRef.current = demo.aiDismissed;
+      settingsCacheRef.current = demo.settingsCache;
       setMovies(demo.movies);
       setWatchlist(demo.watchlist);
+      setAiDismissed(demo.aiDismissed);
+      setSettingsCache(demo.settingsCache);
       setLastSyncedAt(new Date().toISOString());
       return;
     }
 
     const cached = readLiveCache();
+    moviesRef.current = cached.movies;
+    watchlistRef.current = cached.watchlist;
+    aiDismissedRef.current = cached.aiDismissed;
+    settingsCacheRef.current = cached.settingsCache;
     setMovies(cached.movies);
     setWatchlist(cached.watchlist);
+    setAiDismissed(cached.aiDismissed);
+    setSettingsCache(cached.settingsCache);
     setLastSyncedAt(cached.lastSyncedAt);
 
     if (settings.gasUrl && settings.passcode) {
@@ -220,7 +333,13 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
       moviesRef.current = nextMovies;
       setMovies(nextMovies);
       setLastSyncedAt(res.server_time);
-      persistIfLive(nextMovies, watchlistRef.current, res.server_time);
+      persistIfLive(
+        nextMovies,
+        watchlistRef.current,
+        aiDismissedRef.current,
+        settingsCacheRef.current,
+        res.server_time
+      );
       return res.movie;
     },
     [persistIfLive]
@@ -233,7 +352,13 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
       moviesRef.current = nextMovies;
       setMovies(nextMovies);
       setLastSyncedAt(res.server_time);
-      persistIfLive(nextMovies, watchlistRef.current, res.server_time);
+      persistIfLive(
+        nextMovies,
+        watchlistRef.current,
+        aiDismissedRef.current,
+        settingsCacheRef.current,
+        res.server_time
+      );
     },
     [persistIfLive]
   );
@@ -252,7 +377,13 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
       watchlistRef.current = nextWatchlist;
       setWatchlist(nextWatchlist);
       setLastSyncedAt(res.server_time);
-      persistIfLive(moviesRef.current, nextWatchlist, res.server_time);
+      persistIfLive(
+        moviesRef.current,
+        nextWatchlist,
+        aiDismissedRef.current,
+        settingsCacheRef.current,
+        res.server_time
+      );
       return res.item;
     },
     [persistIfLive]
@@ -265,7 +396,13 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
       watchlistRef.current = nextWatchlist;
       setWatchlist(nextWatchlist);
       setLastSyncedAt(res.server_time);
-      persistIfLive(moviesRef.current, nextWatchlist, res.server_time);
+      persistIfLive(
+        moviesRef.current,
+        nextWatchlist,
+        aiDismissedRef.current,
+        settingsCacheRef.current,
+        res.server_time
+      );
     },
     [persistIfLive]
   );
@@ -287,7 +424,13 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
       setMovies(nextMovies);
       setWatchlist(nextWatchlist);
       setLastSyncedAt(res.server_time);
-      persistIfLive(nextMovies, nextWatchlist, res.server_time);
+      persistIfLive(
+        nextMovies,
+        nextWatchlist,
+        aiDismissedRef.current,
+        settingsCacheRef.current,
+        res.server_time
+      );
       return res.movie;
     },
     [persistIfLive]
@@ -304,7 +447,13 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
       moviesRef.current = nextMovies;
       setMovies(nextMovies);
       setLastSyncedAt(res.server_time);
-      persistIfLive(nextMovies, watchlistRef.current, res.server_time);
+      persistIfLive(
+        nextMovies,
+        watchlistRef.current,
+        aiDismissedRef.current,
+        settingsCacheRef.current,
+        res.server_time
+      );
     }
     return res;
   }, [persistIfLive]);
@@ -322,7 +471,13 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
         watchlistRef.current = nextWatchlist;
         setWatchlist(nextWatchlist);
         setLastSyncedAt(res.server_time);
-        persistIfLive(moviesRef.current, nextWatchlist, res.server_time);
+        persistIfLive(
+          moviesRef.current,
+          nextWatchlist,
+          aiDismissedRef.current,
+          settingsCacheRef.current,
+          res.server_time
+        );
       }
       return res;
     },
@@ -336,11 +491,161 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
     []
   );
 
+  const aiRecommend = useCallback(
+    async (params: AiRecommendParams = {}): Promise<AiRecommendResponse> => {
+      const res = await callAiRecommend(params, settingsRef.current);
+      const nextCache = upsertSettingsCacheArray(
+        settingsCacheRef.current,
+        'ai_last_recommendations',
+        {
+          recommendations: res.recommendations,
+          generated_at: res.generated_at,
+          focus_prompt: res.focus_prompt
+        } satisfies AiRecommendationsCache,
+        res.server_time
+      );
+      settingsCacheRef.current = nextCache;
+      setSettingsCache(nextCache);
+      setLastSyncedAt(res.server_time);
+      persistIfLive(
+        moviesRef.current,
+        watchlistRef.current,
+        aiDismissedRef.current,
+        nextCache,
+        res.server_time
+      );
+      return res;
+    },
+    [persistIfLive]
+  );
+
+  const dismissRecommendation = useCallback(
+    async (
+      params: DismissRecommendationParams
+    ): Promise<DismissRecommendationResponse> => {
+      const res = await callDismissRecommendation(params, settingsRef.current);
+      const prevDismissed = aiDismissedRef.current;
+      const alreadyInList = prevDismissed.some((d) => d.id === res.item.id);
+      const nextDismissed = alreadyInList
+        ? prevDismissed
+        : [res.item, ...prevDismissed];
+
+      // Also reflect server-side pruning of settings_cache.ai_last_recommendations
+      let nextCache = settingsCacheRef.current;
+      const currentRecCache = parseAiRecommendationsCache(nextCache);
+      if (currentRecCache) {
+        const targetKey = normalizeTitleKey(res.item.title);
+        const filteredRecs = currentRecCache.recommendations.filter((rec) => {
+          const tk = normalizeTitleKey(rec.title);
+          const ok = normalizeTitleKey(rec.original_title);
+          return tk !== targetKey && ok !== targetKey;
+        });
+        if (filteredRecs.length !== currentRecCache.recommendations.length) {
+          nextCache = upsertSettingsCacheArray(
+            nextCache,
+            'ai_last_recommendations',
+            {
+              recommendations: filteredRecs,
+              generated_at: currentRecCache.generated_at,
+              focus_prompt: currentRecCache.focus_prompt
+            } satisfies AiRecommendationsCache,
+            res.server_time
+          );
+        }
+      }
+
+      aiDismissedRef.current = nextDismissed;
+      settingsCacheRef.current = nextCache;
+      setAiDismissed(nextDismissed);
+      setSettingsCache(nextCache);
+      setLastSyncedAt(res.server_time);
+      persistIfLive(
+        moviesRef.current,
+        watchlistRef.current,
+        nextDismissed,
+        nextCache,
+        res.server_time
+      );
+      return res;
+    },
+    [persistIfLive]
+  );
+
+  const deleteDismissed = useCallback(
+    async (id: string): Promise<void> => {
+      const res = await callDeleteDismissed(id, settingsRef.current);
+      const nextDismissed = aiDismissedRef.current.filter((d) => d.id !== id);
+      aiDismissedRef.current = nextDismissed;
+      setAiDismissed(nextDismissed);
+      setLastSyncedAt(res.server_time);
+      persistIfLive(
+        moviesRef.current,
+        watchlistRef.current,
+        nextDismissed,
+        settingsCacheRef.current,
+        res.server_time
+      );
+    },
+    [persistIfLive]
+  );
+
+  const aiViewingProfile = useCallback(
+    async (params: AiViewingProfileParams = {}): Promise<AiViewingProfileResponse> => {
+      const res = await callAiViewingProfile(params, settingsRef.current);
+      const nextCache = upsertSettingsCacheArray(
+        settingsCacheRef.current,
+        'ai_viewing_profile',
+        res.profile,
+        res.server_time
+      );
+      settingsCacheRef.current = nextCache;
+      setSettingsCache(nextCache);
+      setLastSyncedAt(res.server_time);
+      persistIfLive(
+        moviesRef.current,
+        watchlistRef.current,
+        aiDismissedRef.current,
+        nextCache,
+        res.server_time
+      );
+      return res;
+    },
+    [persistIfLive]
+  );
+
+  const batchUpdateRanks = useCallback(
+    async (updates: BatchRankUpdateItem[]): Promise<BatchUpdateRanksResponse> => {
+      const res = await callBatchUpdateRanks(updates, settingsRef.current);
+      if (res.updated_movies.length > 0) {
+        const updatedMap = new Map(res.updated_movies.map((m) => [m.id, m]));
+        const nextMovies = moviesRef.current.map((m) => updatedMap.get(m.id) ?? m);
+        moviesRef.current = nextMovies;
+        setMovies(nextMovies);
+        setLastSyncedAt(res.server_time);
+        persistIfLive(
+          nextMovies,
+          watchlistRef.current,
+          aiDismissedRef.current,
+          settingsCacheRef.current,
+          res.server_time
+        );
+      }
+      return res;
+    },
+    [persistIfLive]
+  );
+
   const resetDemoData = useCallback(() => {
     const fresh = resetDemoDataset();
     if (settingsRef.current.demoMode) {
+      moviesRef.current = fresh.movies;
+      watchlistRef.current = fresh.watchlist;
+      aiDismissedRef.current = fresh.aiDismissed;
+      settingsCacheRef.current = fresh.settingsCache;
       setMovies(fresh.movies);
       setWatchlist(fresh.watchlist);
+      setAiDismissed(fresh.aiDismissed);
+      setSettingsCache(fresh.settingsCache);
       setLastSyncedAt(new Date().toISOString());
     }
   }, []);
@@ -355,6 +660,10 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
     isReadyToUse,
     movies,
     watchlist,
+    aiDismissed,
+    settingsCache,
+    lastRecommendations,
+    viewingProfile,
     lastSyncedAt,
     isSyncing: syncTimer.isRunning,
     syncElapsedFormatted: syncTimer.formattedElapsed,
@@ -369,6 +678,11 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
     syncGmailTickets,
     checkStreaming,
     aiTonightPick,
+    aiRecommend,
+    dismissRecommendation,
+    deleteDismissed,
+    aiViewingProfile,
+    batchUpdateRanks,
     resetDemoData
   };
 

@@ -43,6 +43,37 @@ export function extractWatchedYear(watchedDate: string): string | null {
 }
 
 /**
+ * Extracts a 1-based month number (1–12) from `watched_date` while excluding unknown dates.
+ */
+export function extractWatchedMonth(watchedDate: string): number | null {
+  if (isUnknownWatchedDate(watchedDate)) {
+    return null;
+  }
+  const match = watchedDate.trim().match(/^\d{4}[-/.](\d{1,2})/);
+  if (!match) {
+    return null;
+  }
+  const m = Number.parseInt(match[1], 10);
+  return m >= 1 && m <= 12 ? m : null;
+}
+
+/**
+ * Normalizes a movie title for case/punctuation-insensitive deduplication.
+ */
+export function normalizeTitleKey(rawTitle: string): string {
+  const trimmed = rawTitle.trim();
+  if (!trimmed) {
+    return '';
+  }
+  const lower = trimmed.normalize('NFKC').toLowerCase();
+  const stripped = lower.replace(
+    /[\s\u3000・:：/／\-－—–!?！？「」『』()（）[\]【】.,、。'"’“”]+/g,
+    ''
+  );
+  return stripped || lower;
+}
+
+/**
  * Extracts a concise release year or preserves free-form text (e.g. `公開未定`).
  */
 export function formatReleaseYear(releaseDate: string): string {
