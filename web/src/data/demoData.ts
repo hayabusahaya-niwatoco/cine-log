@@ -1,12 +1,18 @@
 import type {
+  AiDismissedItem,
+  AiRecommendationItem,
+  AiRecommendationsCache,
+  AiViewingProfile,
   Movie,
+  SettingsCacheItem,
   StreamingJpInfo,
   TmdbMovieDetail,
   TmdbSearchCandidate,
   TonightPickRecommendation,
   WatchlistItem
 } from '../types/models';
-import { parseStreamingJpJson } from '../types/models';
+import { isUnknownWatchedDate, parseStreamingJpJson } from '../types/models';
+import { extractWatchedYear, normalizeTitleKey } from '../utils/urlSafety';
 
 export const DEMO_MOVIES_SEED: Movie[] = [
   {
@@ -824,3 +830,266 @@ export function pickDemoTonightMovie(
     highlight_tags: tags.slice(0, 4)
   };
 }
+
+// ============================================================================
+// Step 3 Demo Fixtures: AI Recommendations, Dismissed History & Viewing Profile
+// ============================================================================
+
+export const DEMO_AI_DISMISSED_SEED: AiDismissedItem[] = [
+  {
+    id: 'demo-dismissed-001',
+    tmdb_id: '577922',
+    title: 'TENET テネット',
+    reason: 'already_watched',
+    dismissed_at: '2026-11-20T12:15:00.000Z'
+  },
+  {
+    id: 'demo-dismissed-002',
+    tmdb_id: '27205',
+    title: 'インセプション',
+    reason: 'not_interested',
+    dismissed_at: '2026-11-28T14:40:00.000Z'
+  }
+];
+
+export const DEMO_AI_RECOMMENDATIONS_SEED: AiRecommendationItem[] = [
+  {
+    title: 'メッセージ',
+    original_title: 'Arrival',
+    release_year: '2016',
+    director: 'ドゥニ・ヴィルヌーヴ',
+    reason:
+      '言語学の静かな解読プロセスを通じて、時間と喪失の受け入れ方を描き切るSFの傑作。巨大な飛行体の静謐な威圧感とヨハン・ヨハンソンの音響設計が、深い余韻を残します。',
+    match_tags: ['静かなSF', '音響設計', '時間と記憶'],
+    similar_to: 'デューン 砂の惑星 PART2'
+  },
+  {
+    title: 'アフター・ヤン',
+    original_title: 'After Yang',
+    release_year: '2022',
+    director: 'コゴナダ',
+    reason:
+      '故障したアンドロイドの記憶の断片を辿る96分の静かな近未来ドラマ。過度な演出を排した建築的なフレーミングと坂本龍一のテーマ曲が、日常の微細な光を再発見させてくれます。',
+    match_tags: ['96分', '静かなSF', 'ミニマル美学'],
+    similar_to: 'PERFECT DAYS'
+  },
+  {
+    title: 'ファースト・マン',
+    original_title: 'First Man',
+    release_year: '2018',
+    director: 'デイミアン・チャゼル',
+    reason:
+      'アポロ11号の偉業を英雄譚ではなく、軋む金属音と密室の閉塞感、そして個人的な喪失の物語として切り取った作品。IMAX的スケールと親密な16mmの質感が同居します。',
+    match_tags: ['音響体験', 'フィルム質感', '歴史ドラマ'],
+    similar_to: 'オッペンハイマー'
+  },
+  {
+    title: 'コロンバス',
+    original_title: 'Columbus',
+    release_year: '2017',
+    director: 'コゴナダ',
+    reason:
+      'モダニズム建築が点在する静かな地方都市で、立ち止まった二人が言葉を交わす104分。誰かを無理に変えようとしない優しい距離感が、『夜明けのすべて』の空気感と響き合います。',
+    match_tags: ['建築美', '静かな対話', '余韻'],
+    similar_to: '夜明けのすべて'
+  }
+];
+
+const DEMO_AI_RECOMMENDATIONS_POOL: AiRecommendationItem[] = [
+  ...DEMO_AI_RECOMMENDATIONS_SEED,
+  {
+    title: 'ブレードランナー 2049',
+    original_title: 'Blade Runner 2049',
+    release_year: '2017',
+    director: 'ドゥニ・ヴィルヌーヴ',
+    reason:
+      'ロジャー・ディーキンスの圧倒的な光と霧の画面設計、身体を震わせる重低音が織りなす孤高のSFノワール。記憶の真贋をめぐる静かな問いが胸に残ります。',
+    match_tags: ['映像美', '圧倒的没入', 'SFノワール'],
+    similar_to: 'デューン 砂の惑星 PART2'
+  },
+  {
+    title: 'アフターサン',
+    original_title: 'Aftersun',
+    release_year: '2022',
+    director: 'シャーロット・ウェルズ',
+    reason:
+      'MiniDVカメラの映像を通して、20年前の父との夏休みを振り返る101分。言葉にならない気配と光の粒子だけで観る者の記憶を呼び覚ます、忘れがたい余韻の1本です。',
+    match_tags: ['101分', '記憶と光', '余韻が深い'],
+    similar_to: '夜明けのすべて'
+  },
+  {
+    title: 'ドライブ・マイ・カー',
+    original_title: 'ドライブ・マイ・カー',
+    release_year: '2021',
+    director: '濱口竜介',
+    reason:
+      '赤いサーブの車内で交わされる静かな対話と多言語演劇の稽古を通じて、喪失の痛みがゆっくりと言葉へと変わっていく179分。観終わった後に長い沈黙を味わいたくなります。',
+    match_tags: ['対話劇', '喪失と再生', '静謐'],
+    similar_to: 'PERFECT DAYS'
+  },
+  {
+    title: 'TAR／ター',
+    original_title: 'TÁR',
+    release_year: '2022',
+    director: 'トッド・フィールド',
+    reason:
+      '世界的指揮者の完璧に統制された日常が、微かな不協和音から徐々に軋み始める心理劇。研ぎ澄まされた音響設計とケイト・ブランシェットの圧倒的な存在感が張り詰めます。',
+    match_tags: ['緊張感', '音響設計', '作家性'],
+    similar_to: 'オッペンハイマー'
+  },
+  {
+    title: 'インサイド・ルーウィン・デイヴィス 名もなき男の歌',
+    original_title: 'Inside Llewyn Davis',
+    release_year: '2013',
+    director: 'ジョエル・コーエン、イーサン・コーエン',
+    reason:
+      '1961年冬のニューヨーク、コートも持たずにギターと猫を抱えて彷徨うフォーク歌手の1週間。冷たい空気と温かな歌声の対比が、小津的な反復のリズムで胸に沁みます。',
+    match_tags: ['104分', '音楽と日常', 'ビターな余韻'],
+    similar_to: 'PERFECT DAYS'
+  }
+];
+
+export const DEMO_AI_VIEWING_PROFILE_SEED: AiViewingProfile = {
+  scope_year: 'all',
+  headline: '「圧倒的な劇場音響」と「日常の静かな光」を往復する鑑賞眼',
+  summary:
+    'あなたの鑑賞ログには、IMAX や 35mm フィルムで身体ごと没入する壮大な叙事詩と、16mm の粒子や日常の反復に宿る静謐な人間ドラマという二つの軸が美しく共存しています。単なる筋書きの起伏よりも、音の設計・画面の規律・鑑賞後に長く残る余韻を深く味わう傾向が顕著です。',
+  favorite_themes: ['音響と空間設計', '静かな余韻', '時間と記憶', 'フィルム質感', '人間観察'],
+  style_tendency:
+    '勝負作はグランドシネマサンシャインや名画座などの映画館（IMAX / 35mm）で体験を最大化し、配信では静かな夜にじっくり対話劇や日本映画を味わうメリハリのある鑑賞スタイルです。',
+  blind_spot_suggestion:
+    '現代の欧米作家・日本映画の充実度に対して、1970年代のヨーロッパ映画や台湾ニューシネマ（エドワード・ヤン、ホウ・シャオシェン等）の空間設計に触れると、今の好みと強く共鳴する新領域が開けそうです。',
+  analyzed_at: '2026-12-04T13:10:00.000Z',
+  movie_count: 7
+};
+
+export const DEMO_SETTINGS_CACHE_SEED: SettingsCacheItem[] = [
+  {
+    key: 'ai_last_recommendations',
+    value_json: JSON.stringify({
+      recommendations: DEMO_AI_RECOMMENDATIONS_SEED,
+      generated_at: '2026-12-05T10:30:00.000Z',
+      focus_prompt: ''
+    } satisfies AiRecommendationsCache),
+    updated_at: '2026-12-05T10:30:00.000Z'
+  },
+  {
+    key: 'ai_viewing_profile',
+    value_json: JSON.stringify(DEMO_AI_VIEWING_PROFILE_SEED),
+    updated_at: DEMO_AI_VIEWING_PROFILE_SEED.analyzed_at
+  }
+];
+
+/**
+ * Generates deduplicated Demo Mode AI recommendations matching an optional focus prompt.
+ */
+export function buildDemoAiRecommendations(
+  movies: Movie[],
+  watchlist: WatchlistItem[],
+  aiDismissed: AiDismissedItem[],
+  focusPrompt?: string
+): AiRecommendationItem[] {
+  const excluded = new Set<string>();
+  const addEx = (s: string) => {
+    const k = normalizeTitleKey(s);
+    if (k) excluded.add(k);
+  };
+
+  for (const m of movies) {
+    addEx(m.title);
+    addEx(m.original_title);
+  }
+  for (const w of watchlist) {
+    addEx(w.title);
+    addEx(w.original_title);
+  }
+  for (const d of aiDismissed) {
+    addEx(d.title);
+  }
+
+  const promptTokens = (focusPrompt ?? '')
+    .trim()
+    .toLowerCase()
+    .split(/[\s、,・/／]+/)
+    .filter(Boolean);
+
+  const eligible = DEMO_AI_RECOMMENDATIONS_POOL.filter((item) => {
+    const tk = normalizeTitleKey(item.title);
+    const ok = normalizeTitleKey(item.original_title);
+    return !excluded.has(tk) && !(ok && excluded.has(ok));
+  });
+
+  if (promptTokens.length > 0) {
+    eligible.sort((a, b) => {
+      const scoreItem = (rec: AiRecommendationItem) => {
+        const hay =
+          `${rec.title} ${rec.original_title} ${rec.director} ${rec.reason} ${rec.match_tags.join(' ')}`.toLowerCase();
+        let score = 0;
+        for (const tok of promptTokens) {
+          if (hay.includes(tok)) score += 3;
+          if ((tok.includes('90') || tok.includes('短')) && hay.includes('96分')) score += 4;
+          if (tok.includes('sf') && hay.includes('sf')) score += 4;
+          if (tok.includes('静') && hay.includes('静')) score += 3;
+        }
+        return score;
+      };
+      return scoreItem(b) - scoreItem(a);
+    });
+  }
+
+  return eligible.slice(0, 5).map((item) => ({
+    ...item,
+    match_tags: [...item.match_tags]
+  }));
+}
+
+/**
+ * Generates a realistic Demo Mode AI viewing profile for `'all'` or a specific 4-digit year.
+ */
+export function buildDemoAiViewingProfile(
+  movies: Movie[],
+  scopeYear: string,
+  nowIso: string
+): AiViewingProfile {
+  const logged = movies.filter((m) => m.status === 'logged');
+  const qualifying =
+    scopeYear === 'all'
+      ? logged
+      : logged.filter(
+          (m) => !isUnknownWatchedDate(m.watched_date) && extractWatchedYear(m.watched_date) === scopeYear
+        );
+
+  const movieCount = qualifying.length;
+  const theaterCount = qualifying.filter((m) => m.watch_method.trim() === '映画館').length;
+  const topTitle =
+    qualifying
+      .slice()
+      .sort((a, b) => (Number.parseFloat(b.rating) || 0) - (Number.parseFloat(a.rating) || 0))[0]
+      ?.title ?? '';
+
+  if (scopeYear === 'all') {
+    return {
+      ...DEMO_AI_VIEWING_PROFILE_SEED,
+      scope_year: 'all',
+      analyzed_at: nowIso,
+      movie_count: movieCount
+    };
+  }
+
+  return {
+    scope_year: scopeYear,
+    headline:
+      theaterCount >= Math.ceil(movieCount / 2)
+        ? `${scopeYear}年は、スクリーンと音響に身を委ねた濃密な一年`
+        : `${scopeYear}年は、静かな余韻と対話を丁寧に拾い集めた一年`,
+    summary: `${scopeYear}年に記録した ${movieCount} 本の鑑賞ログ${
+      topTitle ? `（特に『${topTitle}』など）` : ''
+    }からは、作品の規模に関わらず「音と光の設計」と「観終えた後に残る手触り」を重視する一貫した審美眼が浮かび上がります。`,
+    favorite_themes: ['音響と空間設計', '静かな余韻', '人間ドラマ', '映像の質感'],
+    style_tendency: `映画館での鑑賞が ${theaterCount} 本 / 全 ${movieCount} 本。特別な一本を劇場環境でしっかり味わいつつ、日常のリズムに合わせて配信でも良質な作品を取り入れています。`,
+    blind_spot_suggestion: `${scopeYear}年のラインナップに続いて、ドキュメンタリー作品やアジア圏のインディペンデント映画を数本挟むと、鑑賞の視点がさらに立体的に広がりそうです。`,
+    analyzed_at: nowIso,
+    movie_count: movieCount
+  };
+}
+

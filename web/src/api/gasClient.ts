@@ -1,17 +1,30 @@
 import {
+  buildDemoAiRecommendations,
+  buildDemoAiViewingProfile,
   buildDemoGmailImportCandidates,
   buildDemoStreamingInfo,
+  DEMO_AI_DISMISSED_SEED,
   DEMO_MOVIES_SEED,
+  DEMO_SETTINGS_CACHE_SEED,
   DEMO_WATCHLIST_SEED,
   getDemoTmdbCatalogDetail,
   pickDemoTonightMovie,
   searchDemoTmdbCatalog
 } from '../data/demoData';
 import type {
+  AiDismissedItem,
+  AiRecommendParams,
+  AiRecommendResponse,
+  AiViewingProfileParams,
+  AiViewingProfileResponse,
+  BatchRankUpdateItem,
+  BatchUpdateRanksResponse,
   CheckStreamingParams,
   CheckStreamingResult,
   ConnectionSettings,
   DeleteRecordResponse,
+  DismissRecommendationParams,
+  DismissRecommendationResponse,
   GasAction,
   GasApiResponse,
   GetTmdbDetailResponse,
@@ -21,6 +34,7 @@ import type {
   Movie,
   PingResponse,
   SearchTmdbResponse,
+  SettingsCacheItem,
   TonightPickParams,
   TonightPickResult,
   UpsertMovieResponse,
@@ -28,11 +42,15 @@ import type {
   WatchlistItem,
   WatchlistPriority
 } from '../types/models';
-import { parseStreamingJpJson } from '../types/models';
-import { getTodayJstYmd } from '../utils/urlSafety';
+import { isUnknownWatchedDate, parseStreamingJpJson } from '../types/models';
+import {
+  extractWatchedYear,
+  getTodayJstYmd,
+  normalizeTitleKey
+} from '../utils/urlSafety';
 
 const STORAGE_KEY = 'cine_log_v2_connection_v1';
-const DEMO_STORE_KEY = 'cine_log_v2_demo_data_v2';
+const DEMO_STORE_KEY = 'cine_log_v2_demo_data_v3';
 
 const DEFAULT_SETTINGS: ConnectionSettings = {
   gasUrl: '',
@@ -40,9 +58,11 @@ const DEFAULT_SETTINGS: ConnectionSettings = {
   demoMode: false
 };
 
-interface DemoStoreSnapshot {
+export interface DemoStoreSnapshot {
   movies: Movie[];
   watchlist: WatchlistItem[];
+  aiDismissed: AiDismissedItem[];
+  settingsCache: SettingsCacheItem[];
 }
 
 export class GasClientError extends Error {
@@ -107,14 +127,20 @@ export function clearConnectionCredentials(keepDemoMode = false): ConnectionSett
   return saveConnectionSettings(next);
 }
 
+function createFreshDemoSnapshot(): DemoStoreSnapshot {
+  return {
+    movies: DEMO_MOVIES_SEED.map((m) => ({ ...m })),
+    watchlist: DEMO_WATCHLIST_SEED.map((w) => ({ ...w })),
+    aiDismissed: DEMO_AI_DISMISSED_SEED.map((d) => ({ ...d })),
+    settingsCache: DEMO_SETTINGS_CACHE_SEED.map((c) => ({ ...c }))
+  };
+}
+
 /**
  * Loads isolated Demo Mode dataset from localStorage, seeding from fixtures if absent.
  */
 export function loadDemoDataset(): DemoStoreSnapshot {
-  const defaultSnapshot: DemoStoreSnapshot = {
-    movies: DEMO_MOVIES_SEED.map((m) => ({ ...m })),
-    watchlist: DEMO_WATCHLIST_SEED.map((w) => ({ ...w }))
-  };
+  const defaultSnapshot = createFreshDemoSnapshot();
 
   if (typeof window === 'undefined') {
     return defaultSnapshot;
@@ -133,7 +159,13 @@ export function loadDemoDataset(): DemoStoreSnapshot {
     }
     return {
       movies: parsed.movies,
-      watchlist: parsed.watchlist
+      watchlist: parsed.watchlist,
+      aiDismissed: Array.isArray(parsed.aiDismissed)
+        ? parsed.aiDismissed
+        : defaultSnapshot.aiDismissed,
+      settingsCache: Array.isArray(parsed.settingsCache)
+        ? parsed.settingsCache
+        : defaultSnapshot.settingsCache
     };
   } catch {
     return defaultSnapshot;
@@ -150,14 +182,30 @@ function saveDemoDataset(snapshot: DemoStoreSnapshot): void {
   }
 }
 
+function upsertDemoSettingsCache(
+  demo: DemoStoreSnapshot,
+  key: string,
+  valueObj: unknown,
+  nowIso: string
+): void {
+  const entry: SettingsCacheItem = {
+    key,
+    value_json: JSON.stringify(valueObj),
+    updated_at: nowIso
+  };
+  const idx = demo.settingsCache.findIndex((c) => c.key === key);
+  if (idx >= 0) {
+    demo.settingsCache[idx] = entry;
+  } else {
+    demo.settingsCache.push(entry);
+  }
+}
+
 /**
  * Resets Demo Mode dataset back to initial fixture state.
  */
 export function resetDemoDataset(): DemoStoreSnapshot {
-  const fresh: DemoStoreSnapshot = {
-    movies: DEMO_MOVIES_SEED.map((m) => ({ ...m })),
-    watchlist: DEMO_WATCHLIST_SEED.map((w) => ({ ...w }))
-  };
+  const fresh = createFreshDemoSnapshot();
   saveDemoDataset(fresh);
   return fresh;
 }
@@ -310,8 +358,8 @@ export async function pingBackend(
       sheets: {
         movies: { exists: true, count: demo.movies.length },
         watchlist: { exists: true, count: demo.watchlist.length },
-        ai_dismissed: { exists: true, count: 0 },
-        settings_cache: { exists: true, count: 0 }
+        ai_dismissed: { exists: true, count: demo.aiDismissed.length },
+        settings_cache: { exists: true, count: demo.settingsCache.length }
       },
       config: {
         hasTmdbKey: true,
@@ -343,8 +391,8 @@ export async function listAll(
       ok: true,
       movies: demo.movies,
       watchlist: demo.watchlist,
-      ai_dismissed: [],
-      settings_cache: [],
+      ai_dismissed: demo.aiDismissed,
+      settings_cache: demo.settingsCache,
       server_time: new Date().toISOString()
     };
   }
@@ -878,6 +926,286 @@ export async function aiTonightPick(
   return callGasApi<TonightPickResult>(
     'ai_tonight_pick',
     params as Record<string, unknown>,
+    settings
+  );
+}
+
+/**
+ * Generates up to 5 curated AI movie recommendations (`ai_recommend`) using GEMINI_DEEP_MODEL
+ * or Demo Mode mock handler, persisting results to `settings_cache.ai_last_recommendations`.
+ */
+export async function aiRecommend(
+  params: AiRecommendParams = {},
+  overrideSettings?: ConnectionSettings
+): Promise<AiRecommendResponse> {
+  const settings = overrideSettings ?? loadConnectionSettings();
+  const focusPrompt = (params.focus_prompt ?? '').trim().slice(0, 200);
+
+  if (settings.demoMode) {
+    await delayMs(420);
+    const demo = loadDemoDataset();
+    const nowIso = new Date().toISOString();
+    const recommendations = buildDemoAiRecommendations(
+      demo.movies,
+      demo.watchlist,
+      demo.aiDismissed,
+      focusPrompt
+    );
+    upsertDemoSettingsCache(
+      demo,
+      'ai_last_recommendations',
+      {
+        recommendations,
+        generated_at: nowIso,
+        focus_prompt: focusPrompt
+      },
+      nowIso
+    );
+    saveDemoDataset(demo);
+
+    return {
+      ok: true,
+      recommendations,
+      generated_at: nowIso,
+      focus_prompt: focusPrompt,
+      server_time: nowIso
+    };
+  }
+
+  return callGasApi<AiRecommendResponse>(
+    'ai_recommend',
+    focusPrompt ? { focus_prompt: focusPrompt } : {},
+    settings
+  );
+}
+
+/**
+ * Records a dismissed recommendation in `ai_dismissed` and removes it from cached recommendations.
+ */
+export async function dismissRecommendation(
+  params: DismissRecommendationParams,
+  overrideSettings?: ConnectionSettings
+): Promise<DismissRecommendationResponse> {
+  const settings = overrideSettings ?? loadConnectionSettings();
+  const title = params.title.trim();
+  if (!title) {
+    throw new GasClientError('VALIDATION_ERROR', '作品タイトルが指定されていません。');
+  }
+
+  if (settings.demoMode) {
+    await delayMs(380);
+    const demo = loadDemoDataset();
+    const nowIso = new Date().toISOString();
+    const targetKey = normalizeTitleKey(title);
+
+    const existing = demo.aiDismissed.find(
+      (d) => normalizeTitleKey(d.title) === targetKey
+    );
+    let item: AiDismissedItem;
+    let alreadyDismissed = false;
+
+    if (existing) {
+      item = existing;
+      alreadyDismissed = true;
+    } else {
+      item = {
+        id: generateClientUuid(),
+        tmdb_id: (params.tmdb_id ?? '').trim(),
+        title,
+        reason: (params.reason ?? '').trim() || 'not_interested',
+        dismissed_at: nowIso
+      };
+      demo.aiDismissed.unshift(item);
+    }
+
+    // Prune dismissed title from cached recommendations
+    const recCacheIdx = demo.settingsCache.findIndex(
+      (c) => c.key === 'ai_last_recommendations'
+    );
+    if (recCacheIdx >= 0) {
+      try {
+        const parsed = JSON.parse(demo.settingsCache[recCacheIdx].value_json) as {
+          recommendations?: Array<{ title?: string; original_title?: string }>;
+          generated_at?: string;
+          focus_prompt?: string;
+        };
+        if (parsed && Array.isArray(parsed.recommendations)) {
+          const filtered = parsed.recommendations.filter((rec) => {
+            const tk = normalizeTitleKey(rec.title ?? '');
+            const ok = normalizeTitleKey(rec.original_title ?? '');
+            return tk !== targetKey && ok !== targetKey;
+          });
+          upsertDemoSettingsCache(
+            demo,
+            'ai_last_recommendations',
+            {
+              recommendations: filtered,
+              generated_at: parsed.generated_at ?? nowIso,
+              focus_prompt: parsed.focus_prompt ?? ''
+            },
+            nowIso
+          );
+        }
+      } catch {
+        // Ignore malformed cache
+      }
+    }
+
+    saveDemoDataset(demo);
+    return {
+      ok: true,
+      item,
+      already_dismissed: alreadyDismissed,
+      server_time: nowIso
+    };
+  }
+
+  return callGasApi<DismissRecommendationResponse>(
+    'dismiss_recommendation',
+    {
+      tmdb_id: params.tmdb_id ?? '',
+      title,
+      reason: params.reason ?? 'not_interested'
+    },
+    settings
+  );
+}
+
+/**
+ * Deletes an entry from `ai_dismissed` by UUID so the title can be recommended again.
+ */
+export async function deleteDismissed(
+  id: string,
+  overrideSettings?: ConnectionSettings
+): Promise<DeleteRecordResponse> {
+  const settings = overrideSettings ?? loadConnectionSettings();
+
+  if (settings.demoMode) {
+    await delayMs(360);
+    const demo = loadDemoDataset();
+    const before = demo.aiDismissed.length;
+    demo.aiDismissed = demo.aiDismissed.filter((d) => d.id !== id);
+    saveDemoDataset(demo);
+    return {
+      ok: true,
+      id,
+      deleted: demo.aiDismissed.length < before,
+      server_time: new Date().toISOString()
+    };
+  }
+
+  return callGasApi<DeleteRecordResponse>('delete_dismissed', { id }, settings);
+}
+
+/**
+ * Generates an on-demand editorial AI viewing profile (`ai_viewing_profile`) and caches it.
+ */
+export async function aiViewingProfile(
+  params: AiViewingProfileParams = {},
+  overrideSettings?: ConnectionSettings
+): Promise<AiViewingProfileResponse> {
+  const settings = overrideSettings ?? loadConnectionSettings();
+  const scopeYear = (params.year ?? 'all').trim() || 'all';
+
+  if (settings.demoMode) {
+    await delayMs(440);
+    const demo = loadDemoDataset();
+    const nowIso = new Date().toISOString();
+    const logged = demo.movies.filter((m) => m.status === 'logged');
+    const qualifying =
+      scopeYear === 'all'
+        ? logged
+        : logged.filter(
+            (m) =>
+              !isUnknownWatchedDate(m.watched_date) &&
+              extractWatchedYear(m.watched_date) === scopeYear
+          );
+    if (qualifying.length === 0) {
+      throw new GasClientError(
+        'VALIDATION_ERROR',
+        scopeYear === 'all'
+          ? '分析対象の鑑賞済みログがありません。'
+          : `${scopeYear}年の鑑賞済みログ（日付確定分）がありません。`
+      );
+    }
+
+    const profile = buildDemoAiViewingProfile(demo.movies, scopeYear, nowIso);
+    upsertDemoSettingsCache(demo, 'ai_viewing_profile', profile, nowIso);
+    saveDemoDataset(demo);
+
+    return {
+      ok: true,
+      profile,
+      server_time: nowIso
+    };
+  }
+
+  return callGasApi<AiViewingProfileResponse>(
+    'ai_viewing_profile',
+    { year: scopeYear },
+    settings
+  );
+}
+
+/**
+ * Atomically updates `year_best_rank` (`""` or `"1"`–`"10"`) on multiple `movies` rows.
+ */
+export async function batchUpdateRanks(
+  updates: BatchRankUpdateItem[],
+  overrideSettings?: ConnectionSettings
+): Promise<BatchUpdateRanksResponse> {
+  const settings = overrideSettings ?? loadConnectionSettings();
+  if (!Array.isArray(updates) || updates.length === 0) {
+    throw new GasClientError('VALIDATION_ERROR', '更新対象のランキング変更がありません。');
+  }
+
+  if (settings.demoMode) {
+    await delayMs(400);
+    const demo = loadDemoDataset();
+    const nowIso = new Date().toISOString();
+    const updateMap = new Map<string, string>();
+    for (const u of updates) {
+      const rank = u.year_best_rank.trim();
+      if (rank !== '' && !/^(?:[1-9]|10)$/.test(rank)) {
+        throw new GasClientError(
+          'VALIDATION_ERROR',
+          '年間ベスト順位は 1〜10 または空欄で指定してください。'
+        );
+      }
+      updateMap.set(u.id, rank);
+    }
+
+    const updatedMovies: Movie[] = [];
+    const foundIds = new Set<string>();
+    demo.movies = demo.movies.map((m) => {
+      if (!updateMap.has(m.id)) {
+        return m;
+      }
+      foundIds.add(m.id);
+      const updated: Movie = {
+        ...m,
+        year_best_rank: updateMap.get(m.id) ?? '',
+        updated_at: nowIso
+      };
+      updatedMovies.push(updated);
+      return updated;
+    });
+
+    const notFoundIds = Array.from(updateMap.keys()).filter((id) => !foundIds.has(id));
+    saveDemoDataset(demo);
+
+    return {
+      ok: true,
+      updated_movies: updatedMovies,
+      updated_count: updatedMovies.length,
+      not_found_ids: notFoundIds,
+      server_time: nowIso
+    };
+  }
+
+  return callGasApi<BatchUpdateRanksResponse>(
+    'batch_update_ranks',
+    { updates },
     settings
   );
 }

@@ -906,7 +906,13 @@ test('TMDb endpoints handle missing TMDB_API_KEY, invalid inputs, and upstream H
   assert.ok(!netFailure.message.includes(secretKey), 'Network error must never leak TMDB_API_KEY');
 });
 
-function assertGemini4HydrogenRequestRules(fetchCall, expectedApiKey, expectedModel = 'gemini-4-hydrogen') {
+function assertGemini4HydrogenRequestRules(
+  fetchCall,
+  expectedApiKey,
+  expectedModel = 'gemini-4-hydrogen',
+  expectedThinkingLevel = 'LOW',
+  expectedMaxOutputTokens = 2048
+) {
   const parsedUrl = new URL(fetchCall.url);
   assert.equal(
     parsedUrl.origin + parsedUrl.pathname,
@@ -919,9 +925,10 @@ function assertGemini4HydrogenRequestRules(fetchCall, expectedApiKey, expectedMo
 
   const payload = JSON.parse(fetchCall.params.payload);
   assert.deepEqual(payload.generationConfig, {
-    thinkingConfig: { thinkingLevel: 'LOW' },
-    maxOutputTokens: 2048
+    thinkingConfig: { thinkingLevel: expectedThinkingLevel },
+    maxOutputTokens: expectedMaxOutputTokens
   });
+  assert.notEqual(payload.generationConfig.thinkingConfig.thinkingLevel, 'MINIMAL');
   assert.equal(payload.generationConfig.temperature, undefined);
   assert.equal(payload.generationConfig.topP, undefined);
   assert.equal(payload.generationConfig.topK, undefined);
@@ -1326,4 +1333,463 @@ test('ai_tonight_pick filters candidates, calls Gemini 4 Hydrogen, validates emp
   assert.equal(errRes.error, 'GEMINI_API_ERROR');
   assert.ok(!errRes.message.includes(geminiKey), 'Error message must never leak GEMINI_API_KEY');
 });
+
+test('ai_recommend uses GEMINI_DEEP_MODEL + MEDIUM thinking, deduplicates against movies/watchlist/ai_dismissed, caps focus_prompt, and caches in settings_cache', () => {
+  const geminiKey = 'mock-gemini-deep-secret-step3';
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    GEMINI_API_KEY: geminiKey,
+    GEMINI_DEEP_MODEL: 'gemini-4-neon'
+  });
+
+  // Seed watched movies, watchlist, and dismissed titles
+  harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      title: 'デューン 砂の惑星 PART2',
+      original_title: 'Dune: Part Two',
+      director: 'ドゥニ・ヴィルヌーヴ',
+      genres: 'SF,アドベンチャー',
+      watched_date: '2026-11-16',
+      rating: '5',
+      one_liner: '圧倒的音響体験'
+    }
+  });
+  harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_watchlist',
+    payload: {
+      title: 'ブルータリスト',
+      original_title: 'The Brutalist',
+      director: 'ブラディ・コーベット',
+      priority: 'high'
+    }
+  });
+  harness.postJson({
+    passcode: 'secret-pass',
+    action: 'dismiss_recommendation',
+    payload: {
+      title: 'テネット',
+      reason: 'already_watched'
+    }
+  });
+
+  harness.setUrlFetchHandler(() => ({
+    status: 200,
+    body: {
+      candidates: [
+        {
+          content: {
+            parts: [
+              {
+                text: '```json\n' + JSON.stringify({
+                  recommendations: [
+                    // Duplicate of watched movie by original_title (case/punctuation variant)
+                    {
+                      title: 'デューン PART2',
+                      original_title: 'dune part two',
+                      release_year: '2024',
+                      director: 'ドゥニ・ヴィルヌーヴ',
+                      reason: '重複テスト1',
+                      match_tags: ['SF'],
+                      similar_to: 'デューン 砂の惑星 PART2'
+                    },
+                    // Duplicate of watchlist
+                    {
+                      title: 'ブルータリスト',
+                      original_title: 'The Brutalist',
+                      release_year: '2025',
+                      director: 'ブラディ・コーベット',
+                      reason: '重複テスト2',
+                      match_tags: ['建築'],
+                      similar_to: ''
+                    },
+                    // Duplicate of ai_dismissed
+                    {
+                      title: 'テネット',
+                      original_title: 'Tenet',
+                      release_year: '2020',
+                      director: 'クリストファー・ノーラン',
+                      reason: '重複テスト3',
+                      match_tags: ['SF'],
+                      similar_to: ''
+                    },
+                    // Valid unique recommendations
+                    {
+                      title: 'メッセージ',
+                      original_title: 'Arrival',
+                      release_year: 2016,
+                      director: 'ドゥニ・ヴィルヌーヴ',
+                      reason: '言語と時間の構造を通じて喪失を描く静謐なSFの傑作です。',
+                      match_tags: ['静かなSF', '音響設計', '余韻'],
+                      similar_to: 'デューン 砂の惑星 PART2'
+                    },
+                    // Duplicate inside same batch should be skipped
+                    {
+                      title: 'メッセージ',
+                      original_title: 'Arrival',
+                      release_year: '2016',
+                      director: 'ドゥニ・ヴィルヌーヴ',
+                      reason: 'バッチ内重複',
+                      match_tags: ['SF'],
+                      similar_to: ''
+                    },
+                    {
+                      title: 'アフター・ヤン',
+                      original_title: 'After Yang',
+                      release_year: '2022',
+                      director: 'コゴナダ',
+                      reason: '記憶と家族の輪郭をミニマルな建築美で紡ぐ静かな近未来ドラマ。',
+                      match_tags: ['静かなSF', 'ミニマル', '96分'],
+                      similar_to: 'デューン 砂の惑星 PART2'
+                    }
+                  ]
+                }) + '\n```'
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }));
+
+  const longPrompt = '静かなSFで余韻が残る作品。'.repeat(25); // > 200 chars
+  const res = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'ai_recommend',
+    payload: { focus_prompt: longPrompt }
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.focus_prompt.length, 200);
+  assert.ok(res.generated_at);
+  assert.equal(res.recommendations.length, 2);
+  assert.equal(res.recommendations[0].title, 'メッセージ');
+  assert.equal(res.recommendations[0].release_year, '2016');
+  assert.equal(res.recommendations[1].title, 'アフター・ヤン');
+
+  assert.equal(harness.fetchCalls.length, 1);
+  assertGemini4HydrogenRequestRules(
+    harness.fetchCalls[0],
+    geminiKey,
+    'gemini-4-neon',
+    'MEDIUM',
+    4096
+  );
+
+  // Verify settings_cache persistence (`ai_last_recommendations`)
+  const all = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  const cacheEntry = all.settings_cache.find((c) => c.key === 'ai_last_recommendations');
+  assert.ok(cacheEntry);
+  const parsedCache = JSON.parse(cacheEntry.value_json);
+  assert.equal(parsedCache.recommendations.length, 2);
+  assert.equal(parsedCache.recommendations[0].title, 'メッセージ');
+  assert.equal(parsedCache.focus_prompt.length, 200);
+});
+
+test('dismiss_recommendation deduplicates normalized titles, prunes cached recommendations, and delete_dismissed restores them', () => {
+  const geminiKey = 'mock-gemini-default-model-key';
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    GEMINI_API_KEY: geminiKey
+  });
+
+  // Seed cached recommendations via ai_recommend (uses default gemini-4-hydrogen when GEMINI_DEEP_MODEL unset)
+  harness.setUrlFetchHandler(() => ({
+    status: 200,
+    body: {
+      candidates: [
+        {
+          content: {
+            parts: [
+              {
+                text: JSON.stringify({
+                  recommendations: [
+                    {
+                      title: 'ファースト・マン',
+                      original_title: 'First Man',
+                      release_year: '2018',
+                      director: 'デイミアン・チャゼル',
+                      reason: '静かな緊迫感と音響のリアリズム。',
+                      match_tags: ['宇宙', '音響'],
+                      similar_to: ''
+                    },
+                    {
+                      title: 'コロンバス',
+                      original_title: 'Columbus',
+                      release_year: '2017',
+                      director: 'コゴナダ',
+                      reason: 'モダニズム建築と静かな対話。',
+                      match_tags: ['建築', '静謐'],
+                      similar_to: ''
+                    }
+                  ]
+                })
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }));
+
+  const recRes = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'ai_recommend',
+    payload: {}
+  });
+  assert.equal(recRes.ok, true);
+  assert.equal(recRes.recommendations.length, 2);
+  assertGemini4HydrogenRequestRules(
+    harness.fetchCalls[0],
+    geminiKey,
+    'gemini-4-hydrogen',
+    'MEDIUM',
+    4096
+  );
+
+  // Dismiss ファースト・マン
+  const d1 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'dismiss_recommendation',
+    payload: { title: 'ファースト・マン', reason: 'not_interested' }
+  });
+  assert.equal(d1.ok, true);
+  assert.equal(d1.already_dismissed, false);
+  assert.ok(d1.item.id);
+  assert.ok(d1.item.dismissed_at);
+
+  // Duplicate dismiss with whitespace/punctuation variant is skipped
+  const d2 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'dismiss_recommendation',
+    payload: { title: ' ファーストマン ', reason: 'not_interested' }
+  });
+  assert.equal(d2.ok, true);
+  assert.equal(d2.already_dismissed, true);
+  assert.equal(d2.item.id, d1.item.id);
+
+  const afterDismiss = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  assert.equal(afterDismiss.ai_dismissed.length, 1);
+  const recCache = afterDismiss.settings_cache.find((c) => c.key === 'ai_last_recommendations');
+  const parsedRecs = JSON.parse(recCache.value_json).recommendations;
+  assert.equal(parsedRecs.length, 1);
+  assert.equal(parsedRecs[0].title, 'コロンバス');
+
+  // Restore via delete_dismissed
+  const delRes = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'delete_dismissed',
+    payload: { id: d1.item.id }
+  });
+  assert.equal(delRes.ok, true);
+  assert.equal(delRes.deleted, true);
+
+  const afterRestore = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  assert.equal(afterRestore.ai_dismissed.length, 0);
+});
+
+test('ai_viewing_profile excludes unknown dates for yearly scope, uses GEMINI_DEEP_MODEL + MEDIUM, caches in settings_cache, and redacts errors', () => {
+  const geminiKey = 'mock-gemini-profile-secret-777';
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    GEMINI_API_KEY: geminiKey,
+    GEMINI_DEEP_MODEL: 'gemini-4-neon'
+  });
+
+  // 2026 logged movie
+  harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      title: 'デューン 砂の惑星 PART2',
+      director: 'ドゥニ・ヴィルヌーヴ',
+      genres: 'SF,アドベンチャー',
+      watched_date: '2026-11-16',
+      rating: '5',
+      watch_method: '映画館',
+      format_tags: 'IMAX'
+    }
+  });
+  // Inbox movie in 2026 (must be excluded)
+  harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      status: 'inbox',
+      title: '未確定チケット',
+      watched_date: '2026-12-01'
+    }
+  });
+  // Unknown date 1900-01-01 (must be excluded when year='2026', included when year='all')
+  harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      title: '東京物語',
+      director: '小津安二郎',
+      genres: 'ドラマ',
+      watched_date: '1900-01-01',
+      rating: '4'
+    }
+  });
+  // Blank watched_date (excluded when year='2026')
+  harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      title: '記憶の一本',
+      watched_date: '',
+      rating: '4'
+    }
+  });
+
+  // Year with 0 qualifying movies returns VALIDATION_ERROR without calling Gemini
+  const emptyYear = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'ai_viewing_profile',
+    payload: { year: '2022' }
+  });
+  assert.equal(emptyYear.ok, false);
+  assert.equal(emptyYear.error, 'VALIDATION_ERROR');
+  assert.equal(harness.fetchCalls.length, 0);
+
+  harness.setUrlFetchHandler(() => ({
+    status: 200,
+    body: {
+      candidates: [
+        {
+          content: {
+            parts: [
+              {
+                text: '```json\n' + JSON.stringify({
+                  headline: '劇場空間の音響と静謐な余韻を味わう鑑賞眼',
+                  summary: '2026年は IMAX をはじめ劇場体験の強度を重視した鑑賞が際立っています。',
+                  favorite_themes: ['圧倒的音響体験', 'SF叙事詩', '人間ドラマ'],
+                  style_tendency: '映画館の大画面・特別フォーマットを軸に集中して作品と向き合うスタイル。',
+                  blind_spot_suggestion: '東欧や南米のミニマルな現代ドラマに触れると新たな発見がありそうです。'
+                }) + '\n```'
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }));
+
+  const profileRes = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'ai_viewing_profile',
+    payload: { year: '2026' }
+  });
+
+  assert.equal(profileRes.ok, true);
+  assert.equal(profileRes.profile.scope_year, '2026');
+  assert.equal(profileRes.profile.movie_count, 1);
+  assert.equal(profileRes.profile.headline, '劇場空間の音響と静謐な余韻を味わう鑑賞眼');
+  assert.deepEqual(profileRes.profile.favorite_themes, ['圧倒的音響体験', 'SF叙事詩', '人間ドラマ']);
+  assert.ok(profileRes.profile.analyzed_at);
+
+  assert.equal(harness.fetchCalls.length, 1);
+  const reqBody = assertGemini4HydrogenRequestRules(
+    harness.fetchCalls[0],
+    geminiKey,
+    'gemini-4-neon',
+    'MEDIUM',
+    4096
+  );
+  const promptText = reqBody.contents[0].parts[0].text;
+  assert.ok(promptText.includes('デューン 砂の惑星 PART2'));
+  assert.ok(!promptText.includes('東京物語'), '1900-01-01 must be excluded from 2026 profile');
+  assert.ok(!promptText.includes('記憶の一本'), 'Empty watched_date must be excluded from 2026 profile');
+  assert.ok(!promptText.includes('未確定チケット'), 'Inbox movie must be excluded from profile');
+
+  // Verify settings_cache persistence
+  const all = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  const cacheEntry = all.settings_cache.find((c) => c.key === 'ai_viewing_profile');
+  assert.ok(cacheEntry);
+  assert.equal(JSON.parse(cacheEntry.value_json).scope_year, '2026');
+
+  // Upstream error redacts GEMINI_API_KEY
+  harness.setUrlFetchHandler(() => ({
+    status: 500,
+    body: { error: { message: `Upstream error for key ${geminiKey}` } }
+  }));
+  const errRes = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'ai_viewing_profile',
+    payload: { year: 'all' }
+  });
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.error, 'GEMINI_API_ERROR');
+  assert.ok(!errRes.message.includes(geminiKey));
+});
+
+test('batch_update_ranks atomically updates multiple movies under a single LockService lock and validates rank bounds', () => {
+  const harness = createGasHarness({ API_PASSCODE: 'secret-pass' });
+
+  const m1 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: { title: '作品A', watched_date: '2026-03-01', rating: '5', year_best_rank: '1' }
+  }).movie;
+  const m2 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: { title: '作品B', watched_date: '2026-05-01', rating: '5', year_best_rank: '2' }
+  }).movie;
+  const m3 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: { title: '作品C', watched_date: '2026-08-01', rating: '4', year_best_rank: '' }
+  }).movie;
+
+  // Reject invalid rank > 10
+  const invalidRank = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'batch_update_ranks',
+    payload: { updates: [{ id: m1.id, year_best_rank: '11' }] }
+  });
+  assert.equal(invalidRank.ok, false);
+  assert.equal(invalidRank.error, 'VALIDATION_ERROR');
+
+  // Reject empty updates
+  const emptyUpdates = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'batch_update_ranks',
+    payload: { updates: [] }
+  });
+  assert.equal(emptyUpdates.ok, false);
+  assert.equal(emptyUpdates.error, 'VALIDATION_ERROR');
+
+  const beforeLocks = harness.getLockStats().lockAcquireCount;
+  const batchRes = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'batch_update_ranks',
+    payload: {
+      updates: [
+        { id: m1.id, year_best_rank: '' },
+        { id: m2.id, year_best_rank: '1' },
+        { id: m3.id, year_best_rank: '2' }
+      ]
+    }
+  });
+
+  assert.equal(batchRes.ok, true);
+  assert.equal(batchRes.updated_count, 3);
+  assert.deepEqual(batchRes.not_found_ids, []);
+  // Single atomic lock acquisition for all 3 updates
+  assert.equal(harness.getLockStats().lockAcquireCount, beforeLocks + 1);
+  assert.equal(harness.getLockStats().lockHeld, false);
+
+  const listed = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  const byId = new Map(listed.movies.map((m) => [m.id, m]));
+  assert.equal(byId.get(m1.id).year_best_rank, '');
+  assert.equal(byId.get(m1.id).title, '作品A');
+  assert.equal(byId.get(m2.id).year_best_rank, '1');
+  assert.equal(byId.get(m3.id).year_best_rank, '2');
+  assert.equal(byId.get(m3.id).updated_at, batchRes.server_time);
+});
+
 

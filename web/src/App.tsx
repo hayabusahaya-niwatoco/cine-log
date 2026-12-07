@@ -4,9 +4,10 @@ import {
   loadConnectionSettings,
   saveConnectionSettings
 } from './api/gasClient';
-import { EditorialPlaceholder } from './components/EditorialPlaceholder';
+import { DiscoverView } from './components/DiscoverView';
 import { LogsView } from './components/LogsView';
 import { SettingsView } from './components/SettingsView';
+import { StatsView } from './components/StatsView';
 import { WatchlistView } from './components/WatchlistView';
 import { CineLogProvider, useCineLogStore } from './state/CineLogContext';
 import type { ConnectionSettings, NavTabId } from './types/models';
@@ -215,7 +216,10 @@ function AppShellInner({
 
       <main
         className={`editorial-main ${
-          activeTab === 'logs' || activeTab === 'watchlist'
+          activeTab === 'logs' ||
+          activeTab === 'watchlist' ||
+          activeTab === 'discover' ||
+          activeTab === 'stats'
             ? 'editorial-main--wide'
             : ''
         }`.trim()}
@@ -232,10 +236,13 @@ function AppShellInner({
             onOpenSettings={() => setActiveTab('settings')}
             onEnableDemoMode={onEnableDemoMode}
           />
+        ) : activeTab === 'discover' ? (
+          <DiscoverView
+            onOpenSettings={() => setActiveTab('settings')}
+            onEnableDemoMode={onEnableDemoMode}
+          />
         ) : (
-          <EditorialPlaceholder
-            tabId={activeTab}
-            settings={settings}
+          <StatsView
             onOpenSettings={() => setActiveTab('settings')}
             onEnableDemoMode={onEnableDemoMode}
           />
