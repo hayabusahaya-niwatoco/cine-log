@@ -14,3 +14,19 @@ createRoot(rootElement).render(
     <App />
   </StrictMode>
 );
+
+if (
+  import.meta.env.PROD &&
+  typeof window !== 'undefined' &&
+  'serviceWorker' in navigator
+) {
+  window.addEventListener('load', () => {
+    const baseUrl = import.meta.env.BASE_URL || '/cine-log/';
+    const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
+    navigator.serviceWorker
+      .register(`${normalizedBase}sw.js`, { scope: normalizedBase })
+      .catch(() => {
+        // Ignore Service Worker registration failures in unsupported/private contexts
+      });
+  });
+}

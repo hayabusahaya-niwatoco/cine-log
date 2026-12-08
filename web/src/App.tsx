@@ -134,7 +134,7 @@ function AppShellInner({
   setActiveTab,
   onEnableDemoMode
 }: AppShellInnerProps) {
-  const { resetDemoData } = useCineLogStore();
+  const { resetDemoData, isOnline } = useCineLogStore();
   const hasCredentials = Boolean(settings.gasUrl && settings.passcode);
 
   return (
@@ -170,6 +170,22 @@ function AppShellInner({
         </div>
       )}
 
+      {!isOnline && (
+        <div
+          id="offline-status-banner"
+          className="offline-banner"
+          role="status"
+          aria-live="polite"
+        >
+          <div className="offline-banner__inner">
+            <span className="status-dot status-dot--offline" aria-hidden="true" />
+            <span>
+              オフライン閲覧モード — キャッシュ済みのログ・Watchlistを閲覧中（追加・編集・AI機能はオンライン時に利用できます）
+            </span>
+          </div>
+        </div>
+      )}
+
       <header className="masthead">
         <div className="masthead__inner">
           <div className="masthead__brand">
@@ -197,18 +213,22 @@ function AppShellInner({
               className={`status-dot ${
                 settings.demoMode
                   ? 'status-dot--demo'
-                  : hasCredentials
-                    ? 'status-dot--connected'
-                    : ''
+                  : !isOnline
+                    ? 'status-dot--offline'
+                    : hasCredentials
+                      ? 'status-dot--connected'
+                      : ''
               }`}
               aria-hidden="true"
             />
             <span>
               {settings.demoMode
                 ? 'Demo'
-                : hasCredentials
-                  ? 'GAS 設定済'
-                  : '未接続'}
+                : !isOnline
+                  ? 'オフライン'
+                  : hasCredentials
+                    ? 'GAS 設定済'
+                    : '未接続'}
             </span>
           </div>
         </div>

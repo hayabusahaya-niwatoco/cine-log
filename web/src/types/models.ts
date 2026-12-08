@@ -96,7 +96,7 @@ export interface ConnectionSettings {
 }
 
 /**
- * GAS Web API action names (Step 0–3).
+ * GAS Web API action names (Step 0–4).
  */
 export type GasAction =
   | 'ping'
@@ -115,7 +115,10 @@ export type GasAction =
   | 'dismiss_recommendation'
   | 'delete_dismissed'
   | 'ai_viewing_profile'
-  | 'batch_update_ranks';
+  | 'batch_update_ranks'
+  | 'generate_svg_poster'
+  | 'get_svg_poster'
+  | 'delete_svg_poster';
 
 export interface StreamingSource {
   title: string;
@@ -247,6 +250,33 @@ export interface BatchUpdateRanksResponse {
   updated_movies: Movie[];
   updated_count: number;
   not_found_ids: string[];
+  server_time: string;
+}
+
+export interface GenerateSvgPosterParams {
+  movie_id: string;
+  motif_prompt?: string;
+}
+
+export interface SvgPosterResult {
+  ok: true;
+  movie: Movie;
+  file_id: string;
+  svg_markup: string;
+  server_time: string;
+}
+
+export interface GetSvgPosterResponse {
+  ok: true;
+  file_id: string;
+  svg_markup: string;
+  server_time: string;
+}
+
+export interface DeleteSvgPosterResponse {
+  ok: true;
+  movie: Movie;
+  deleted_file_id: string;
   server_time: string;
 }
 

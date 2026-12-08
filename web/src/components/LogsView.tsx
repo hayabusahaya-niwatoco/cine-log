@@ -95,6 +95,7 @@ export function LogsView({ onOpenSettings, onEnableDemoMode }: LogsViewProps) {
     settings,
     isReadyToUse,
     movies,
+    svgPosters,
     isSyncing,
     syncElapsedFormatted,
     syncError,
@@ -956,6 +957,11 @@ export function LogsView({ onOpenSettings, onEnableDemoMode }: LogsViewProps) {
                           posterUrl={movie.poster_url}
                           title={movie.title}
                           releaseDate={movie.release_date}
+                          svgMarkup={
+                            movie.svg_poster_file_id
+                              ? svgPosters[movie.svg_poster_file_id] ?? null
+                              : null
+                          }
                           className="movie-editorial-card__poster"
                         />
 
@@ -1042,6 +1048,11 @@ export function LogsView({ onOpenSettings, onEnableDemoMode }: LogsViewProps) {
                         posterUrl={movie.poster_url}
                         title={movie.title}
                         releaseDate={movie.release_date}
+                        svgMarkup={
+                          movie.svg_poster_file_id
+                            ? svgPosters[movie.svg_poster_file_id] ?? null
+                            : null
+                        }
                         className="poster-grid__poster"
                       />
                       <div className="poster-grid__caption">

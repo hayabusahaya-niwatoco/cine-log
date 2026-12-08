@@ -16,9 +16,12 @@ import {
   checkStreaming as callCheckStreaming,
   deleteDismissed as callDeleteDismissed,
   deleteMovie,
+  deleteSvgPoster as callDeleteSvgPoster,
   deleteWatchlist,
   dismissRecommendation as callDismissRecommendation,
   GasClientError,
+  generateSvgPoster as callGenerateSvgPoster,
+  getSvgPoster as callGetSvgPoster,
   listAll,
   loadDemoDataset,
   moveWatchlistToMovie,
@@ -41,11 +44,14 @@ import type {
   CheckStreamingParams,
   CheckStreamingResult,
   ConnectionSettings,
+  DeleteSvgPosterResponse,
   DismissRecommendationParams,
   DismissRecommendationResponse,
+  GenerateSvgPosterParams,
   GmailSyncResult,
   Movie,
   SettingsCacheItem,
+  SvgPosterResult,
   TonightPickParams,
   TonightPickResult,
   WatchlistItem
@@ -54,6 +60,12 @@ import {
   parseAiRecommendationsCache,
   parseAiViewingProfile
 } from '../types/models';
+import {
+  getCachedSvgPoster,
+  loadSvgPosterCacheMap,
+  removeCachedSvgPoster,
+  setCachedSvgPoster
+} from '../utils/svgSafety';
 import { normalizeTitleKey } from '../utils/urlSafety';
 
 const LIVE_CACHE_KEY = 'cine_log_v2_live_cache_v1';
@@ -127,10 +139,12 @@ export interface CineLogStoreValue {
   settings: ConnectionSettings;
   isConfigured: boolean;
   isReadyToUse: boolean;
+  isOnline: boolean;
   movies: Movie[];
   watchlist: WatchlistItem[];
   aiDismissed: AiDismissedItem[];
   settingsCache: SettingsCacheItem[];
+  svgPosters: Record<string, string>;
   lastRecommendations: AiRecommendationsCache | null;
   viewingProfile: AiViewingProfile | null;
   lastSyncedAt: string | null;
@@ -159,6 +173,9 @@ export interface CineLogStoreValue {
   deleteDismissed: (id: string) => Promise<void>;
   aiViewingProfile: (params?: AiViewingProfileParams) => Promise<AiViewingProfileResponse>;
   batchUpdateRanks: (updates: BatchRankUpdateItem[]) => Promise<BatchUpdateRanksResponse>;
+  generateSvgPoster: (params: GenerateSvgPosterParams) => Promise<SvgPosterResult>;
+  getSvgPoster: (fileId: string) => Promise<string | null>;
+  deleteSvgPoster: (movieId: string) => Promise<DeleteSvgPosterResponse>;
   resetDemoData: () => void;
 }
 
@@ -178,10 +195,14 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
         watchlist: demo.watchlist,
         aiDismissed: demo.aiDismissed,
         settingsCache: demo.settingsCache,
+        svgPosters: demo.svgPosters,
         lastSyncedAt: null as string | null
       };
     }
-    return readLiveCache();
+    return {
+      ...readLiveCache(),
+      svgPosters: loadSvgPosterCacheMap()
+    };
     // Only run on first mount; mode transitions handled in effect below
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -191,6 +212,10 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
   const [aiDismissed, setAiDismissed] = useState<AiDismissedItem[]>(initialData.aiDismissed);
   const [settingsCache, setSettingsCache] = useState<SettingsCacheItem[]>(
     initialData.settingsCache
+  );
+  const [svgPosters, setSvgPosters] = useState<Record<string, string>>(initialData.svgPosters);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator === 'undefined' ? true : navigator.onLine
   );
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(initialData.lastSyncedAt);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -206,6 +231,27 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
   aiDismissedRef.current = aiDismissed;
   const settingsCacheRef = useRef(settingsCache);
   settingsCacheRef.current = settingsCache;
+  const svgPostersRef = useRef(svgPosters);
+  svgPostersRef.current = svgPosters;
+  const inFlightSvgFetchesRef = useRef<Map<string, Promise<string | null>>>(new Map());
+
+  useEffect(() => {
+    if (typeof window === 'undefined') {
+      return;
+    }
+    function handleOnline() {
+      setIsOnline(true);
+    }
+    function handleOffline() {
+      setIsOnline(false);
+    }
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
 
   const isConfigured = Boolean(settings.gasUrl && settings.passcode);
   const isReadyToUse = settings.demoMode || isConfigured;
@@ -287,35 +333,43 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
     }
   }, [syncTimer]);
 
-  // Swap datasets immediately when Demo Mode toggles, and trigger live sync when configured
+  // Swap datasets immediately when Demo Mode toggles, and trigger live sync when configured & online
   useEffect(() => {
     setSyncError(null);
+    inFlightSvgFetchesRef.current.clear();
+
     if (settings.demoMode) {
       const demo = loadDemoDataset();
       moviesRef.current = demo.movies;
       watchlistRef.current = demo.watchlist;
       aiDismissedRef.current = demo.aiDismissed;
       settingsCacheRef.current = demo.settingsCache;
+      svgPostersRef.current = demo.svgPosters;
       setMovies(demo.movies);
       setWatchlist(demo.watchlist);
       setAiDismissed(demo.aiDismissed);
       setSettingsCache(demo.settingsCache);
+      setSvgPosters(demo.svgPosters);
       setLastSyncedAt(new Date().toISOString());
       return;
     }
 
     const cached = readLiveCache();
+    const cachedSvgs = loadSvgPosterCacheMap();
     moviesRef.current = cached.movies;
     watchlistRef.current = cached.watchlist;
     aiDismissedRef.current = cached.aiDismissed;
     settingsCacheRef.current = cached.settingsCache;
+    svgPostersRef.current = cachedSvgs;
     setMovies(cached.movies);
     setWatchlist(cached.watchlist);
     setAiDismissed(cached.aiDismissed);
     setSettingsCache(cached.settingsCache);
+    setSvgPosters(cachedSvgs);
     setLastSyncedAt(cached.lastSyncedAt);
 
-    if (settings.gasUrl && settings.passcode) {
+    const onlineNow = typeof navigator === 'undefined' ? true : navigator.onLine;
+    if (settings.gasUrl && settings.passcode && onlineNow) {
       void refreshAll();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -635,6 +689,129 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
     [persistIfLive]
   );
 
+  const generateSvgPoster = useCallback(
+    async (params: GenerateSvgPosterParams): Promise<SvgPosterResult> => {
+      const prevMovie = moviesRef.current.find((m) => m.id === params.movie_id);
+      const oldFileId = prevMovie?.svg_poster_file_id ?? '';
+      const res = await callGenerateSvgPoster(params, settingsRef.current);
+
+      const nextMovies = moviesRef.current.map((m) =>
+        m.id === res.movie.id ? res.movie : m
+      );
+      moviesRef.current = nextMovies;
+      setMovies(nextMovies);
+      setLastSyncedAt(res.server_time);
+
+      if (!settingsRef.current.demoMode) {
+        if (oldFileId && oldFileId !== res.file_id) {
+          removeCachedSvgPoster(oldFileId);
+        }
+        setCachedSvgPoster(res.file_id, res.svg_markup);
+      }
+
+      const nextSvgs = { ...svgPostersRef.current };
+      if (oldFileId && oldFileId !== res.file_id) {
+        delete nextSvgs[oldFileId];
+      }
+      nextSvgs[res.file_id] = res.svg_markup;
+      svgPostersRef.current = nextSvgs;
+      setSvgPosters(nextSvgs);
+
+      persistIfLive(
+        nextMovies,
+        watchlistRef.current,
+        aiDismissedRef.current,
+        settingsCacheRef.current,
+        res.server_time
+      );
+      return res;
+    },
+    [persistIfLive]
+  );
+
+  const getSvgPoster = useCallback(async (fileId: string): Promise<string | null> => {
+    const trimmedId = fileId.trim();
+    if (!trimmedId) {
+      return null;
+    }
+
+    const inMemory = svgPostersRef.current[trimmedId];
+    if (inMemory) {
+      return inMemory;
+    }
+
+    if (!settingsRef.current.demoMode) {
+      const fromStorage = getCachedSvgPoster(trimmedId);
+      if (fromStorage) {
+        const nextSvgs = { ...svgPostersRef.current, [trimmedId]: fromStorage };
+        svgPostersRef.current = nextSvgs;
+        setSvgPosters(nextSvgs);
+        return fromStorage;
+      }
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return null;
+      }
+    }
+
+    const existingPromise = inFlightSvgFetchesRef.current.get(trimmedId);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const fetchPromise = (async () => {
+      try {
+        const res = await callGetSvgPoster(trimmedId, settingsRef.current);
+        if (!settingsRef.current.demoMode) {
+          setCachedSvgPoster(trimmedId, res.svg_markup);
+        }
+        const nextSvgs = { ...svgPostersRef.current, [trimmedId]: res.svg_markup };
+        svgPostersRef.current = nextSvgs;
+        setSvgPosters(nextSvgs);
+        return res.svg_markup;
+      } finally {
+        inFlightSvgFetchesRef.current.delete(trimmedId);
+      }
+    })();
+
+    inFlightSvgFetchesRef.current.set(trimmedId, fetchPromise);
+    return fetchPromise;
+  }, []);
+
+  const deleteSvgPoster = useCallback(
+    async (movieId: string): Promise<DeleteSvgPosterResponse> => {
+      const res = await callDeleteSvgPoster(movieId, settingsRef.current);
+      const nextMovies = moviesRef.current.map((m) =>
+        m.id === res.movie.id ? res.movie : m
+      );
+      moviesRef.current = nextMovies;
+      setMovies(nextMovies);
+      setLastSyncedAt(res.server_time);
+
+      const removedId = res.deleted_file_id;
+      if (removedId) {
+        if (!settingsRef.current.demoMode) {
+          removeCachedSvgPoster(removedId);
+        }
+        if (removedId in svgPostersRef.current) {
+          const nextSvgs = { ...svgPostersRef.current };
+          delete nextSvgs[removedId];
+          svgPostersRef.current = nextSvgs;
+          setSvgPosters(nextSvgs);
+        }
+      }
+
+      persistIfLive(
+        nextMovies,
+        watchlistRef.current,
+        aiDismissedRef.current,
+        settingsCacheRef.current,
+        res.server_time
+      );
+      return res;
+    },
+    [persistIfLive]
+  );
+
   const resetDemoData = useCallback(() => {
     const fresh = resetDemoDataset();
     if (settingsRef.current.demoMode) {
@@ -642,10 +819,12 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
       watchlistRef.current = fresh.watchlist;
       aiDismissedRef.current = fresh.aiDismissed;
       settingsCacheRef.current = fresh.settingsCache;
+      svgPostersRef.current = fresh.svgPosters;
       setMovies(fresh.movies);
       setWatchlist(fresh.watchlist);
       setAiDismissed(fresh.aiDismissed);
       setSettingsCache(fresh.settingsCache);
+      setSvgPosters(fresh.svgPosters);
       setLastSyncedAt(new Date().toISOString());
     }
   }, []);
@@ -658,10 +837,12 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
     settings,
     isConfigured,
     isReadyToUse,
+    isOnline,
     movies,
     watchlist,
     aiDismissed,
     settingsCache,
+    svgPosters,
     lastRecommendations,
     viewingProfile,
     lastSyncedAt,
@@ -683,6 +864,9 @@ export function CineLogProvider({ settings, children }: CineLogProviderProps) {
     deleteDismissed,
     aiViewingProfile,
     batchUpdateRanks,
+    generateSvgPoster,
+    getSvgPoster,
+    deleteSvgPoster,
     resetDemoData
   };
 

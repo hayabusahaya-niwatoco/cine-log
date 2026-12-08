@@ -78,7 +78,7 @@ export const DEMO_MOVIES_SEED: Movie[] = [
     original_title: 'Dune: Part Two',
     tmdb_id: '693134',
     poster_url: 'https://image.tmdb.org/t/p/w500/1pdfLvkbY9ohJlCjQH2CZjjYVvJ.jpg',
-    svg_poster_file_id: '',
+    svg_poster_file_id: 'demo-svg-dune-001',
     release_date: '2024-03-15',
     director: 'ドゥニ・ヴィルヌーヴ',
     cast: 'ティモシー・シャラメ、ゼンデイヤ、レベッカ・ファーガソン',
@@ -158,8 +158,8 @@ export const DEMO_MOVIES_SEED: Movie[] = [
     title: 'PERFECT DAYS',
     original_title: 'Perfect Days',
     tmdb_id: '976893',
-    poster_url: 'https://image.tmdb.org/t/p/w500/hUu9zyZmDd8VZegKi1iK1Vk0RYS.jpg',
-    svg_poster_file_id: '',
+    poster_url: '',
+    svg_poster_file_id: 'demo-svg-perfect-days-001',
     release_date: '2023-12-22',
     director: 'ヴィム・ヴェンダース',
     cast: '役所広司、柄本時生、中野有紗',
@@ -1092,4 +1092,116 @@ export function buildDemoAiViewingProfile(
     movie_count: movieCount
   };
 }
+
+// ============================================================================
+// Step 4 Demo Fixtures: Minimalist Swiss / Mid-Century Geometric SVG Posters
+// ============================================================================
+
+export const DEMO_SVG_POSTERS_SEED: Record<string, string> = {
+  'demo-svg-dune-001': [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600">',
+    '<rect width="400" height="600" fill="#F3ECE1"/>',
+    '<circle cx="200" cy="215" r="92" fill="#B45309"/>',
+    '<circle cx="238" cy="186" r="24" fill="#F3ECE1"/>',
+    '<circle cx="200" cy="215" r="134" fill="none" stroke="#1C1917" stroke-width="1.5" stroke-opacity="0.35"/>',
+    '<line x1="56" y1="364" x2="344" y2="364" stroke="#1C1917" stroke-width="1.5"/>',
+    '<path d="M0 436 Q130 374 252 426 T400 408 L400 600 L0 600 Z" fill="#1C1917"/>',
+    '<path d="M0 492 Q178 442 400 508 L400 600 L0 600 Z" fill="#78350F" fill-opacity="0.72"/>',
+    '<rect x="197" y="215" width="6" height="196" fill="#F3ECE1"/>',
+    '</svg>'
+  ].join(''),
+  'demo-svg-perfect-days-001': [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600">',
+    '<rect width="400" height="600" fill="#F6F5F0"/>',
+    '<rect x="52" y="64" width="296" height="392" fill="none" stroke="#1F2937" stroke-width="2"/>',
+    '<line x1="200" y1="64" x2="200" y2="456" stroke="#1F2937" stroke-width="1.5"/>',
+    '<line x1="52" y1="260" x2="348" y2="260" stroke="#1F2937" stroke-width="1.5"/>',
+    '<circle cx="152" cy="196" r="64" fill="#2F5D50" fill-opacity="0.88"/>',
+    '<circle cx="238" cy="236" r="46" fill="#84A98C" fill-opacity="0.78"/>',
+    '<circle cx="258" cy="168" r="22" fill="#D97706"/>',
+    '<circle cx="136" cy="316" r="30" fill="#84A98C" fill-opacity="0.55"/>',
+    '<rect x="52" y="492" width="148" height="10" fill="#1F2937"/>',
+    '<rect x="216" y="492" width="132" height="10" fill="#2F5D50"/>',
+    '</svg>'
+  ].join('')
+};
+
+/**
+ * Generates a tasteful, clean mid-century / Swiss editorial geometric SVG poster in Demo Mode
+ * (`viewBox="0 0 400 600"`, zero `<text>`, 2–4 restrained colors, <= 12 primitives).
+ */
+export function buildDemoGeometricSvgPoster(
+  movie: Movie,
+  motifPrompt?: string,
+  salt = ''
+): string {
+  const seedText = `${movie.title}|${movie.director}|${movie.genres}|${motifPrompt ?? ''}|${salt}`;
+  const hash = Math.abs(hashString(seedText));
+
+  const palettes: Array<[string, string, string, string]> = [
+    ['#F5F3EE', '#111827', '#B45309', '#9CA3AF'],
+    ['#F4F6F8', '#0F172A', '#1D4ED8', '#64748B'],
+    ['#F7F3ED', '#1C1917', '#991B1B', '#D6D3D1'],
+    ['#F2F5F2', '#14532D', '#D97706', '#86EFAC'],
+    ['#18181B', '#F8FAFC', '#D97706', '#52525B']
+  ];
+
+  const [bg, primary, accent, muted] = palettes[hash % palettes.length];
+  const variant = (hash >> 3) % 4;
+
+  if (variant === 0) {
+    // Swiss Bauhaus Concentric Arcs & Horizon
+    return [
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600">',
+      `<rect width="400" height="600" fill="${bg}"/>`,
+      `<circle cx="200" cy="240" r="118" fill="${primary}"/>`,
+      `<circle cx="200" cy="240" r="58" fill="${accent}"/>`,
+      `<rect x="64" y="392" width="272" height="12" fill="${primary}"/>`,
+      `<rect x="64" y="424" width="168" height="6" fill="${muted}"/>`,
+      `<line x1="200" y1="68" x2="200" y2="532" stroke="${bg}" stroke-width="2" stroke-opacity="0.7"/>`,
+      '</svg>'
+    ].join('');
+  }
+
+  if (variant === 1) {
+    // Architectural Monolith & Split Sun
+    return [
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600">',
+      `<rect width="400" height="600" fill="${bg}"/>`,
+      `<path d="M84 310 A116 116 0 0 1 316 310 Z" fill="${accent}"/>`,
+      `<rect x="132" y="180" width="136" height="300" fill="${primary}"/>`,
+      `<rect x="168" y="216" width="64" height="128" fill="${bg}"/>`,
+      `<line x1="56" y1="480" x2="344" y2="480" stroke="${primary}" stroke-width="3"/>`,
+      `<circle cx="200" cy="112" r="14" fill="${muted}"/>`,
+      '</svg>'
+    ].join('');
+  }
+
+  if (variant === 2) {
+    // Geometric Prism & Orbit Lines
+    return [
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600">',
+      `<rect width="400" height="600" fill="${bg}"/>`,
+      `<polygon points="200,96 324,380 76,380" fill="${primary}"/>`,
+      `<polygon points="200,196 276,380 124,380" fill="${accent}"/>`,
+      `<circle cx="200" cy="380" r="82" fill="none" stroke="${muted}" stroke-width="2"/>`,
+      `<line x1="52" y1="496" x2="348" y2="496" stroke="${primary}" stroke-width="2"/>`,
+      `<circle cx="200" cy="148" r="12" fill="${bg}"/>`,
+      '</svg>'
+    ].join('');
+  }
+
+  // Minimal Grid & Offset Spheres
+  return [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600">',
+    `<rect width="400" height="600" fill="${bg}"/>`,
+    `<rect x="56" y="72" width="288" height="456" fill="none" stroke="${muted}" stroke-width="1.5"/>`,
+    `<circle cx="164" cy="232" r="84" fill="${primary}"/>`,
+    `<circle cx="244" cy="336" r="72" fill="${accent}" fill-opacity="0.9"/>`,
+    `<line x1="56" y1="300" x2="344" y2="300" stroke="${bg}" stroke-width="3"/>`,
+    `<rect x="84" y="456" width="232" height="8" fill="${primary}"/>`,
+    '</svg>'
+  ].join('');
+}
+
 

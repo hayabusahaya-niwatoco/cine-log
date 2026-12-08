@@ -3507,5 +3507,164 @@ textarea {
   }
 }
 
+/* ============================================================================
+   Step 4: Minimal Geometric SVG Poster Studio & Offline Mode Polish
+   ============================================================================ */
+
+.offline-banner {
+  background-color: var(--bg-secondary);
+  border-bottom: 1px solid var(--border-subtle);
+  padding: var(--space-1) var(--space-2);
+}
+
+.offline-banner__inner {
+  max-width: var(--container-wide-width);
+  margin: 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.status-dot--offline {
+  background-color: var(--star-filled);
+}
+
+.poster-frame--svg {
+  background-color: var(--bg-primary);
+}
+
+.poster-frame__img--svg {
+  object-fit: cover;
+}
+
+.detail-hero__poster-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.detail-hero__poster-status {
+  font-size: 0.6875rem;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.poster-source-switch {
+  display: grid;
+  grid-template-columns: 1fr;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-primary);
+  overflow: hidden;
+}
+
+.poster-source-switch__btn {
+  min-height: 32px;
+  padding: 5px 6px;
+  border: none;
+  background: transparent;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.poster-source-switch__btn + .poster-source-switch__btn {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.poster-source-switch__btn--active {
+  background-color: var(--text-primary);
+  color: var(--text-inverse);
+  font-weight: 600;
+}
+
+.detail-svg-studio {
+  margin-top: var(--space-3);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.svg-studio-panel {
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: var(--space-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+}
+
+.svg-studio-panel__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-1-5);
+}
+
+.svg-studio-panel__lead {
+  margin-top: 4px;
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.svg-studio-panel__controls {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.svg-studio-panel__input {
+  background-color: var(--bg-primary);
+  font-size: var(--text-sm);
+}
+
+.svg-studio-panel__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.svg-studio-guard-note {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+@media (min-width: 768px) {
+  .detail-hero {
+    grid-template-columns: 164px minmax(0, 1fr);
+  }
+
+  .detail-hero__poster {
+    width: 164px;
+  }
+
+  .poster-source-switch {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .poster-source-switch__btn {
+    min-height: 34px;
+    padding: 4px 4px;
+    font-size: 0.65rem;
+  }
+
+  .poster-source-switch__btn + .poster-source-switch__btn {
+    border-top: none;
+    border-left: 1px solid var(--border-subtle);
+  }
+}
+
+
 
 

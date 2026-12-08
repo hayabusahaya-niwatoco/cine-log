@@ -1,11 +1,13 @@
 import {
   buildDemoAiRecommendations,
   buildDemoAiViewingProfile,
+  buildDemoGeometricSvgPoster,
   buildDemoGmailImportCandidates,
   buildDemoStreamingInfo,
   DEMO_AI_DISMISSED_SEED,
   DEMO_MOVIES_SEED,
   DEMO_SETTINGS_CACHE_SEED,
+  DEMO_SVG_POSTERS_SEED,
   DEMO_WATCHLIST_SEED,
   getDemoTmdbCatalogDetail,
   pickDemoTonightMovie,
@@ -23,10 +25,13 @@ import type {
   CheckStreamingResult,
   ConnectionSettings,
   DeleteRecordResponse,
+  DeleteSvgPosterResponse,
   DismissRecommendationParams,
   DismissRecommendationResponse,
   GasAction,
   GasApiResponse,
+  GenerateSvgPosterParams,
+  GetSvgPosterResponse,
   GetTmdbDetailResponse,
   GmailSyncResult,
   ListAllResponse,
@@ -35,6 +40,7 @@ import type {
   PingResponse,
   SearchTmdbResponse,
   SettingsCacheItem,
+  SvgPosterResult,
   TonightPickParams,
   TonightPickResult,
   UpsertMovieResponse,
@@ -43,6 +49,7 @@ import type {
   WatchlistPriority
 } from '../types/models';
 import { isUnknownWatchedDate, parseStreamingJpJson } from '../types/models';
+import { sanitizeClientSvgMarkup } from '../utils/svgSafety';
 import {
   extractWatchedYear,
   getTodayJstYmd,
@@ -50,7 +57,7 @@ import {
 } from '../utils/urlSafety';
 
 const STORAGE_KEY = 'cine_log_v2_connection_v1';
-const DEMO_STORE_KEY = 'cine_log_v2_demo_data_v3';
+const DEMO_STORE_KEY = 'cine_log_v2_demo_data_v4';
 
 const DEFAULT_SETTINGS: ConnectionSettings = {
   gasUrl: '',
@@ -63,6 +70,7 @@ export interface DemoStoreSnapshot {
   watchlist: WatchlistItem[];
   aiDismissed: AiDismissedItem[];
   settingsCache: SettingsCacheItem[];
+  svgPosters: Record<string, string>;
 }
 
 export class GasClientError extends Error {
@@ -132,7 +140,8 @@ function createFreshDemoSnapshot(): DemoStoreSnapshot {
     movies: DEMO_MOVIES_SEED.map((m) => ({ ...m })),
     watchlist: DEMO_WATCHLIST_SEED.map((w) => ({ ...w })),
     aiDismissed: DEMO_AI_DISMISSED_SEED.map((d) => ({ ...d })),
-    settingsCache: DEMO_SETTINGS_CACHE_SEED.map((c) => ({ ...c }))
+    settingsCache: DEMO_SETTINGS_CACHE_SEED.map((c) => ({ ...c })),
+    svgPosters: { ...DEMO_SVG_POSTERS_SEED }
   };
 }
 
@@ -157,6 +166,10 @@ export function loadDemoDataset(): DemoStoreSnapshot {
       window.localStorage.setItem(DEMO_STORE_KEY, JSON.stringify(defaultSnapshot));
       return defaultSnapshot;
     }
+    const parsedSvgMap =
+      parsed.svgPosters && typeof parsed.svgPosters === 'object'
+        ? (parsed.svgPosters as Record<string, string>)
+        : defaultSnapshot.svgPosters;
     return {
       movies: parsed.movies,
       watchlist: parsed.watchlist,
@@ -165,7 +178,8 @@ export function loadDemoDataset(): DemoStoreSnapshot {
         : defaultSnapshot.aiDismissed,
       settingsCache: Array.isArray(parsed.settingsCache)
         ? parsed.settingsCache
-        : defaultSnapshot.settingsCache
+        : defaultSnapshot.settingsCache,
+      svgPosters: parsedSvgMap
     };
   } catch {
     return defaultSnapshot;
@@ -334,6 +348,16 @@ export async function callGasApi<T extends { ok: true }>(
     } else if (parsed.error === 'GMAIL_UNAVAILABLE') {
       message =
         'GAS 側で Gmail 権限が未承認です。GAS エディタから syncGmailTicketsTrigger を一度実行し、新バージョンで再デプロイしてください。';
+    } else if (parsed.error === 'RATING_GUARD') {
+      message = parsed.message || 'SVGポスター生成は★4以上の作品のみ利用できます。';
+    } else if (parsed.error === 'MISSING_SVG_FOLDER_ID') {
+      message =
+        'GAS のスクリプトプロパティに SVG_FOLDER_ID が設定されていません。gas/SETUP.md の Step 4 手順を確認してください。';
+    } else if (parsed.error === 'DRIVE_UNAVAILABLE' || parsed.error === 'DRIVE_FOLDER_ERROR') {
+      message =
+        'Google Drive の svg-posters フォルダにアクセスできません。GAS エディタで verifySvgFolderAccess を実行し、新バージョンで再デプロイしてください。';
+    } else if (parsed.error === 'FORBIDDEN') {
+      message = '指定された SVG ポスターへのアクセス権が確認できませんでした。';
     }
     throw new GasClientError(parsed.error || 'API_ERROR', message);
   }
@@ -1209,3 +1233,200 @@ export async function batchUpdateRanks(
     settings
   );
 }
+
+/**
+ * Generates (or regenerates) a minimalist geometric SVG poster for a logged ★4+ movie
+ * (`generate_svg_poster`), storing it in Google Drive (`SVG_FOLDER_ID`) or Demo Mode local store.
+ */
+export async function generateSvgPoster(
+  params: GenerateSvgPosterParams,
+  overrideSettings?: ConnectionSettings
+): Promise<SvgPosterResult> {
+  const settings = overrideSettings ?? loadConnectionSettings();
+  const movieId = params.movie_id.trim();
+  const motifPrompt = (params.motif_prompt ?? '').trim().slice(0, 200);
+
+  if (!movieId) {
+    throw new GasClientError('VALIDATION_ERROR', '対象作品 ID が指定されていません。');
+  }
+
+  if (settings.demoMode) {
+    await delayMs(450);
+    const demo = loadDemoDataset();
+    const targetIdx = demo.movies.findIndex((m) => m.id === movieId);
+    if (targetIdx < 0) {
+      throw new GasClientError('NOT_FOUND', '対象の鑑賞ログが見つかりません。');
+    }
+
+    const movie = demo.movies[targetIdx];
+    const ratingNum = Number.parseFloat(movie.rating);
+    if (movie.status !== 'logged' || Number.isNaN(ratingNum) || ratingNum < 4) {
+      throw new GasClientError(
+        'RATING_GUARD',
+        'SVGポスター生成は★4以上の作品のみ利用できます。'
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const salt = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const rawSvg = buildDemoGeometricSvgPoster(movie, motifPrompt, salt);
+    const safeSvg = sanitizeClientSvgMarkup(rawSvg);
+    if (!safeSvg) {
+      throw new GasClientError('VALIDATION_ERROR', '生成された SVG の検証に失敗しました。');
+    }
+
+    const prevFileId = movie.svg_poster_file_id;
+    const newFileId = `demo-svg-${movieId.slice(0, 16)}-${Date.now()}`;
+    const updatedMovie: Movie = {
+      ...movie,
+      svg_poster_file_id: newFileId,
+      updated_at: nowIso
+    };
+
+    demo.movies[targetIdx] = updatedMovie;
+    if (prevFileId && prevFileId in demo.svgPosters) {
+      delete demo.svgPosters[prevFileId];
+    }
+    demo.svgPosters[newFileId] = safeSvg;
+    saveDemoDataset(demo);
+
+    return {
+      ok: true,
+      movie: updatedMovie,
+      file_id: newFileId,
+      svg_markup: safeSvg,
+      server_time: nowIso
+    };
+  }
+
+  const res = await callGasApi<SvgPosterResult>(
+    'generate_svg_poster',
+    motifPrompt ? { movie_id: movieId, motif_prompt: motifPrompt } : { movie_id: movieId },
+    settings
+  );
+
+  const safeSvg = sanitizeClientSvgMarkup(res.svg_markup);
+  if (!safeSvg) {
+    throw new GasClientError(
+      'VALIDATION_ERROR',
+      'サーバーから返却された SVG ポスターの安全性検証に失敗しました。'
+    );
+  }
+
+  return {
+    ...res,
+    svg_markup: safeSvg
+  };
+}
+
+/**
+ * Fetches an SVG poster by Drive `file_id` (`get_svg_poster`) with server ownership verification
+ * and defensive client-side SVG sanitization.
+ */
+export async function getSvgPoster(
+  fileId: string,
+  overrideSettings?: ConnectionSettings
+): Promise<GetSvgPosterResponse> {
+  const settings = overrideSettings ?? loadConnectionSettings();
+  const trimmedId = fileId.trim();
+
+  if (!trimmedId) {
+    throw new GasClientError('VALIDATION_ERROR', 'SVG ファイル ID が指定されていません。');
+  }
+
+  if (settings.demoMode) {
+    await delayMs(420);
+    const demo = loadDemoDataset();
+    const isLinked = demo.movies.some((m) => m.svg_poster_file_id === trimmedId);
+    if (!isLinked) {
+      throw new GasClientError(
+        'FORBIDDEN',
+        '指定された SVG ポスターは鑑賞ログに紐付いていません。'
+      );
+    }
+
+    const rawSvg = demo.svgPosters[trimmedId] ?? DEMO_SVG_POSTERS_SEED[trimmedId];
+    const safeSvg = sanitizeClientSvgMarkup(rawSvg);
+    if (!safeSvg) {
+      throw new GasClientError('NOT_FOUND', 'SVG ポスターデータが見つかりません。');
+    }
+
+    return {
+      ok: true,
+      file_id: trimmedId,
+      svg_markup: safeSvg,
+      server_time: new Date().toISOString()
+    };
+  }
+
+  const res = await callGasApi<GetSvgPosterResponse>(
+    'get_svg_poster',
+    { file_id: trimmedId },
+    settings
+  );
+
+  const safeSvg = sanitizeClientSvgMarkup(res.svg_markup);
+  if (!safeSvg) {
+    throw new GasClientError(
+      'VALIDATION_ERROR',
+      '取得した SVG ポスターの安全性検証に失敗しました。'
+    );
+  }
+
+  return {
+    ...res,
+    svg_markup: safeSvg
+  };
+}
+
+/**
+ * Clears `movies.svg_poster_file_id` and safely trashes the linked Drive SVG file (`delete_svg_poster`).
+ */
+export async function deleteSvgPoster(
+  movieId: string,
+  overrideSettings?: ConnectionSettings
+): Promise<DeleteSvgPosterResponse> {
+  const settings = overrideSettings ?? loadConnectionSettings();
+  const trimmedId = movieId.trim();
+
+  if (!trimmedId) {
+    throw new GasClientError('VALIDATION_ERROR', '対象作品 ID が指定されていません。');
+  }
+
+  if (settings.demoMode) {
+    await delayMs(430);
+    const demo = loadDemoDataset();
+    const targetIdx = demo.movies.findIndex((m) => m.id === trimmedId);
+    if (targetIdx < 0) {
+      throw new GasClientError('NOT_FOUND', '対象の鑑賞ログが見つかりません。');
+    }
+
+    const movie = demo.movies[targetIdx];
+    const prevFileId = movie.svg_poster_file_id;
+    const nowIso = new Date().toISOString();
+    const updatedMovie: Movie = {
+      ...movie,
+      svg_poster_file_id: '',
+      updated_at: nowIso
+    };
+    demo.movies[targetIdx] = updatedMovie;
+    if (prevFileId && prevFileId in demo.svgPosters) {
+      delete demo.svgPosters[prevFileId];
+    }
+    saveDemoDataset(demo);
+
+    return {
+      ok: true,
+      movie: updatedMovie,
+      deleted_file_id: prevFileId,
+      server_time: nowIso
+    };
+  }
+
+  return callGasApi<DeleteSvgPosterResponse>(
+    'delete_svg_poster',
+    { movie_id: trimmedId },
+    settings
+  );
+}
+

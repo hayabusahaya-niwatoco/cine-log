@@ -285,6 +285,24 @@ function createGasHarness(initialProps = {}) {
         gmailSearchCalls.push({ query, start, max });
         return gmailThreads.slice(start, start + max);
       }
+    },
+    DriveApp: {
+      getFolderById(folderId) {
+        driveCalls.getFolderById.push(folderId);
+        const folder = driveFolders.get(folderId);
+        if (!folder) {
+          throw new Error(`Mock Drive folder not found: ${folderId}`);
+        }
+        return folder;
+      },
+      getFileById(fileId) {
+        driveCalls.getFileById.push(fileId);
+        const file = driveFiles.get(fileId);
+        if (!file) {
+          throw new Error(`Mock Drive file not found: ${fileId}`);
+        }
+        return file;
+      }
     }
   };
 
@@ -292,6 +310,69 @@ function createGasHarness(initialProps = {}) {
   const fetchCalls = [];
   let gmailThreads = [];
   const gmailSearchCalls = [];
+  let driveFileCounter = 0;
+  const driveFolders = new Map();
+  const driveFiles = new Map();
+  const driveCalls = {
+    getFolderById: [],
+    getFileById: []
+  };
+
+  function createMockDriveFile({ id, name, content, mimeType = 'image/svg+xml', folderId = '' }) {
+    const fileId = id || `mock-drive-file-${++driveFileCounter}`;
+    const record = {
+      id: fileId,
+      name,
+      content: String(content),
+      mimeType,
+      folderId,
+      trashed: false,
+      getId() {
+        return this.id;
+      },
+      getName() {
+        return this.name;
+      },
+      getMimeType() {
+        return this.mimeType;
+      },
+      getBlob() {
+        const self = this;
+        return {
+          getDataAsString() {
+            return self.content;
+          }
+        };
+      },
+      setTrashed(flag) {
+        this.trashed = Boolean(flag);
+        return this;
+      },
+      isTrashed() {
+        return this.trashed;
+      }
+    };
+    driveFiles.set(fileId, record);
+    return record;
+  }
+
+  function registerMockDriveFolder(folderId, folderName = 'svg-posters') {
+    const folder = {
+      id: folderId,
+      name: folderName,
+      getId() {
+        return this.id;
+      },
+      getName() {
+        return this.name;
+      },
+      createFile(name, content, mimeType) {
+        return createMockDriveFile({ name, content, mimeType, folderId });
+      }
+    };
+    driveFolders.set(folderId, folder);
+    return folder;
+  }
 
   vm.createContext(sandbox);
   vm.runInContext(CODE_GS_SOURCE, sandbox, { filename: 'Code.gs' });
@@ -315,6 +396,11 @@ function createGasHarness(initialProps = {}) {
     postJson,
     fetchCalls,
     gmailSearchCalls,
+    driveFolders,
+    driveFiles,
+    driveCalls,
+    registerMockDriveFolder,
+    createMockDriveFile,
     setUrlFetchHandler(fn) {
       urlFetchHandler = fn;
     },
@@ -1791,5 +1877,337 @@ test('batch_update_ranks atomically updates multiple movies under a single LockS
   assert.equal(byId.get(m3.id).year_best_rank, '2');
   assert.equal(byId.get(m3.id).updated_at, batchRes.server_time);
 });
+
+// ============================================================================
+// Step 4 Tests: Strict SVG Sanitizer, ★4+ Guard, Generate / Get / Delete SVG Poster
+// ============================================================================
+
+test('sanitizeSvgMarkup_ rejects unsafe constructs, external URLs, and oversized payloads while accepting clean geometric SVG', () => {
+  const { sandbox } = createGasHarness({ API_PASSCODE: 'secret-pass' });
+
+  const cleanSvg = [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 1200">',
+    '  <rect width="400" height="600" fill="#F8F9FA" />',
+    '  <circle cx="200" cy="240" r="96" fill="#111827" />',
+    '  <line x1="60" y1="420" x2="340" y2="420" stroke="#B45309" stroke-width="4" />',
+    '</svg>'
+  ].join('\n');
+
+  const sanitized = sandbox.sanitizeSvgMarkup_(cleanSvg);
+  assert.ok(sanitized.startsWith('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600">'));
+  assert.ok(sanitized.endsWith('</svg>'));
+  assert.ok(sanitized.includes('<circle cx="200" cy="240" r="96" fill="#111827" />'));
+
+  // Accepts markdown-fenced SVG without explicit xmlns/viewBox and enforces both
+  const fencedClean = '```svg\n<svg><rect width="400" height="600" fill="#111827"/></svg>\n```';
+  const normalizedFenced = sandbox.sanitizeSvgMarkup_(fencedClean);
+  assert.equal(
+    normalizedFenced,
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600"><rect width="400" height="600" fill="#111827"/></svg>'
+  );
+
+  const unsafeCases = [
+    ['script tag', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600"><script>alert(1)</script><rect width="400" height="600"/></svg>'],
+    ['inline onclick', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600"><rect width="400" height="600" onclick="alert(1)"/></svg>'],
+    ['slash onload', '<svg/onload="alert(1)" xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>'],
+    ['foreignObject', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600"><foreignObject width="100" height="100"><div>hi</div></foreignObject></svg>'],
+    ['iframe', '<svg xmlns="http://www.w3.org/2000/svg"><iframe src="https://evil.example"></iframe></svg>'],
+    ['object', '<svg xmlns="http://www.w3.org/2000/svg"><object data="x"></object></svg>'],
+    ['embed', '<svg xmlns="http://www.w3.org/2000/svg"><embed src="x"/></svg>'],
+    ['image with external https', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600"><image href="https://evil.example/a.png" width="400" height="600"/></svg>'],
+    ['use tag', '<svg xmlns="http://www.w3.org/2000/svg"><use href="#x"/></svg>'],
+    ['javascript URI', '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="javascript:alert(1)" width="10" height="10"/></svg>'],
+    ['data URI', '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(data:image/svg+xml;base64,abc)" width="10" height="10"/></svg>'],
+    ['external https in attribute', '<svg xmlns="http://www.w3.org/2000/svg"><rect style="background:url(https://evil.example/track.png)" width="10" height="10"/></svg>'],
+    ['empty svg', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600">   </svg>'],
+    ['non-svg text', 'hello world'],
+    ['oversized > 25000 bytes', `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600"><path d="${'M0 0 '.repeat(6000)}"/></svg>`]
+  ];
+
+  for (const [label, badSvg] of unsafeCases) {
+    assert.throws(
+      () => sandbox.sanitizeSvgMarkup_(badSvg),
+      (err) => err && err.code === 'VALIDATION_ERROR',
+      `Expected VALIDATION_ERROR for case: ${label}`
+    );
+  }
+});
+
+test('generate_svg_poster enforces ★4+ rating guard and logged status without calling Gemini', () => {
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    GEMINI_API_KEY: 'mock-gemini-key',
+    SVG_FOLDER_ID: 'svg-folder-001'
+  });
+  harness.registerMockDriveFolder('svg-folder-001', 'svg-posters');
+
+  const rated3 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: { title: '星3作品', rating: '3', status: 'logged' }
+  }).movie;
+
+  const unrated = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: { title: '未評価作品', rating: '', status: 'logged' }
+  }).movie;
+
+  const inboxHigh = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: { title: '未確定チケット', rating: '5', status: 'inbox' }
+  }).movie;
+
+  for (const target of [rated3, unrated, inboxHigh]) {
+    const res = harness.postJson({
+      passcode: 'secret-pass',
+      action: 'generate_svg_poster',
+      payload: { movie_id: target.id }
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, 'RATING_GUARD');
+    assert.equal(res.message, 'SVGポスター生成は★4以上の作品のみ利用できます。');
+  }
+
+  assert.equal(harness.fetchCalls.length, 0, 'Gemini API must never be called when rating guard blocks');
+  assert.equal(harness.driveFiles.size, 0, 'No Drive files should be created when rating guard blocks');
+});
+
+test('generate_svg_poster creates Drive SVG file, updates movies.svg_poster_file_id, and safely trashes old file on regeneration', () => {
+  const geminiKey = 'mock-gemini-svg-secret-key';
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    GEMINI_API_KEY: geminiKey,
+    GEMINI_DEEP_MODEL: 'gemini-4-neon',
+    SVG_FOLDER_ID: 'svg-folder-main'
+  });
+  harness.registerMockDriveFolder('svg-folder-main', 'svg-posters');
+
+  const movie = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      title: 'デューン 砂の惑星 PART2',
+      original_title: 'Dune: Part Two',
+      director: 'ドゥニ・ヴィルヌーヴ',
+      rating: '5',
+      one_liner: '砂虫ライドの低音と砂塵。'
+    }
+  }).movie;
+
+  let callCount = 0;
+  harness.setUrlFetchHandler(() => {
+    callCount += 1;
+    const circleR = callCount === 1 ? 88 : 112;
+    return {
+      status: 200,
+      body: {
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600"><rect width="400" height="600" fill="#F4EFE6"/><circle cx="200" cy="230" r="${circleR}" fill="#B45309"/><path d="M0 440 Q200 370 400 440 L400 600 L0 600 Z" fill="#1F2937"/></svg>`,
+                    concept: '砂丘と太陽の幾何学構成'
+                  })
+                }
+              ]
+            }
+          }
+        ]
+      }
+    };
+  });
+
+  // 1st generation
+  const gen1 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'generate_svg_poster',
+    payload: {
+      movie_id: movie.id,
+      motif_prompt: '砂漠の地平線と赤い太陽'
+    }
+  });
+
+  assert.equal(gen1.ok, true);
+  assert.ok(gen1.file_id);
+  assert.equal(gen1.movie.svg_poster_file_id, gen1.file_id);
+  assert.ok(gen1.svg_markup.includes('r="88"'));
+  assert.equal(harness.fetchCalls.length, 1);
+  assertGemini4HydrogenRequestRules(
+    harness.fetchCalls[0],
+    geminiKey,
+    'gemini-4-neon',
+    'MEDIUM',
+    4096
+  );
+
+  const file1 = harness.driveFiles.get(gen1.file_id);
+  assert.ok(file1);
+  assert.equal(file1.getMimeType(), 'image/svg+xml');
+  assert.equal(file1.isTrashed(), false);
+  assert.match(file1.getName(), /^poster_.*\.svg$/);
+
+  // 2nd generation (regeneration) must trash file1 and link file2
+  const gen2 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'generate_svg_poster',
+    payload: { movie_id: movie.id }
+  });
+
+  assert.equal(gen2.ok, true);
+  assert.notEqual(gen2.file_id, gen1.file_id);
+  assert.equal(gen2.movie.svg_poster_file_id, gen2.file_id);
+  assert.ok(gen2.svg_markup.includes('r="112"'));
+  assert.equal(file1.isTrashed(), true, 'Previous Drive SVG file should be trashed on regeneration');
+  assert.equal(harness.driveFiles.get(gen2.file_id).isTrashed(), false);
+
+  // Verify sheet persistence
+  const all = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  const savedMovie = all.movies.find((m) => m.id === movie.id);
+  assert.equal(savedMovie.svg_poster_file_id, gen2.file_id);
+
+  // Regeneration still succeeds even if old Drive file is already missing
+  harness.driveFiles.delete(gen2.file_id);
+  const gen3 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'generate_svg_poster',
+    payload: { movie_id: movie.id }
+  });
+  assert.equal(gen3.ok, true);
+  assert.notEqual(gen3.file_id, gen2.file_id);
+});
+
+test('generate_svg_poster returns MISSING_SVG_FOLDER_ID when SVG_FOLDER_ID is unset', () => {
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    GEMINI_API_KEY: 'mock-key'
+  });
+
+  const movie = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: { title: '高評価作品', rating: '4.5' }
+  }).movie;
+
+  const res = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'generate_svg_poster',
+    payload: { movie_id: movie.id }
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'MISSING_SVG_FOLDER_ID');
+  assert.equal(harness.fetchCalls.length, 0);
+});
+
+test('get_svg_poster enforces movies ownership check before calling DriveApp and returns sanitized SVG', () => {
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    SVG_FOLDER_ID: 'svg-folder-main'
+  });
+  harness.registerMockDriveFolder('svg-folder-main', 'svg-posters');
+
+  // Unreferenced private Drive file must NEVER be read
+  harness.createMockDriveFile({
+    id: 'private-drive-secret-file',
+    name: 'secret.svg',
+    content: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600"><rect width="400" height="600" fill="#111827"/></svg>'
+  });
+
+  const denied = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'get_svg_poster',
+    payload: { file_id: 'private-drive-secret-file' }
+  });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error, 'FORBIDDEN');
+  assert.equal(
+    harness.driveCalls.getFileById.length,
+    0,
+    'DriveApp.getFileById must not be called for unreferenced file_id'
+  );
+
+  // Linked file succeeds and returns sanitized SVG
+  const linkedFile = harness.createMockDriveFile({
+    id: 'linked-svg-file-001',
+    name: 'poster_linked.svg',
+    content: '<svg viewBox="0 0 100 100"><rect width="400" height="600" fill="#FFFFFF"/><circle cx="200" cy="300" r="80" fill="#111827"/></svg>'
+  });
+
+  harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      title: 'PERFECT DAYS',
+      rating: '5',
+      svg_poster_file_id: linkedFile.getId()
+    }
+  });
+
+  const okRes = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'get_svg_poster',
+    payload: { file_id: linkedFile.getId() }
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.file_id, linkedFile.getId());
+  assert.ok(okRes.svg_markup.startsWith('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600">'));
+  assert.equal(harness.driveCalls.getFileById.length, 1);
+
+  // Tampered Drive file with <script> is defensively rejected on read
+  linkedFile.content = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600"><script>alert(1)</script><rect width="400" height="600"/></svg>';
+  const tamperedRes = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'get_svg_poster',
+    payload: { file_id: linkedFile.getId() }
+  });
+  assert.equal(tamperedRes.ok, false);
+  assert.equal(tamperedRes.error, 'VALIDATION_ERROR');
+});
+
+test('delete_svg_poster clears movies.svg_poster_file_id under LockService and safely trashes Drive file', () => {
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    SVG_FOLDER_ID: 'svg-folder-main'
+  });
+  harness.registerMockDriveFolder('svg-folder-main', 'svg-posters');
+
+  const file = harness.createMockDriveFile({
+    id: 'svg-to-delete-001',
+    name: 'poster_delete.svg',
+    content: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600"><rect width="400" height="600" fill="#111827"/></svg>'
+  });
+
+  const movie = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      title: 'オッペンハイマー',
+      rating: '5',
+      svg_poster_file_id: file.getId()
+    }
+  }).movie;
+
+  const beforeLocks = harness.getLockStats().lockAcquireCount;
+  const delRes = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'delete_svg_poster',
+    payload: { movie_id: movie.id }
+  });
+
+  assert.equal(delRes.ok, true);
+  assert.equal(delRes.movie.svg_poster_file_id, '');
+  assert.equal(delRes.deleted_file_id, 'svg-to-delete-001');
+  assert.equal(file.isTrashed(), true);
+  assert.equal(harness.getLockStats().lockAcquireCount, beforeLocks + 1);
+  assert.equal(harness.getLockStats().lockHeld, false);
+
+  const listed = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  const updated = listed.movies.find((m) => m.id === movie.id);
+  assert.equal(updated.svg_poster_file_id, '');
+});
+
 
 
