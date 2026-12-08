@@ -58,6 +58,18 @@ Apps Script エディタ左メニューの **「プロジェクトの設定」�
    - **Watchlist 優先度変換**: `高` → `high`, `中` → `medium`, `低` → `low`。
 4. `movies` シートおよび `watchlist` シートの件数・内容を確認したら、誤操作防止のためスクリプトプロパティから **`LEGACY_SHEET_ID` を削除** しておくことを推奨します。
 
+### 移行後の TMDb メタデータ一括補完 (`backfillTmdbMetadata`)
+
+旧スプレッドシートからの移行直後は `tmdb_id`・`poster_url`・`genres`・`runtime_min` が空欄のため、GAS エディタからバッチ補完を実行できます。
+
+1. スクリプトプロパティに **`TMDB_API_KEY`** が設定されていることを確認します（v3 API Key / v4 Read Access Token いずれも対応）。
+2. Apps Script エディタ上部の関数選択ドロップダウンから **`backfillTmdbMetadata`** を選択し、**「実行」** をクリックします。
+   - GAS の 6 分実行制限内で安全に完了するよう、1 回の実行につき最大 **40 件**（`movies` → `watchlist` の順）ずつ処理します。
+   - 既存の邦題・メモ・一言・評価・鑑賞日・入力済みの監督／主演などは上書きせず、空欄項目（`tmdb_id`, `poster_url`, `genres`, `runtime_min`、および空欄／`未定`・`公開未定` の `original_title`/`director`/`cast`/`release_date`）のみ補完します。
+3. 実行ログに出力されるサマリー（例: `{"ok":true,"processed":40,"updated":38,"missed":2,"remaining":166,"missed_titles":[...]}`）を確認し、**`remaining: 0` になるまで `backfillTmdbMetadata` を繰り返し実行**します。
+   - TMDb でヒットしなかった行の `id` は `settings_cache`（キー: `tmdb_backfill_missed_ids`）に記録されるため、次回実行時は自動スキップされて残りの行へ進みます。
+   - `missed_titles` に出力された作品は、PWA の編集モーダル内 TMDb 検索から手動で紐付けてください。後日あらためて未ヒット行を再試行したい場合は **`resetTmdbBackfillMissed`** を実行してから再度 `backfillTmdbMetadata` を実行します。
+
 ---
 
 ## 5. Web アプリとしてデプロイ

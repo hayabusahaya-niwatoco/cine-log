@@ -303,11 +303,17 @@ function createGasHarness(initialProps = {}) {
         }
         return file;
       }
+    },
+    Logger: {
+      log(msg) {
+        loggerMessages.push(String(msg));
+      }
     }
   };
 
   let urlFetchHandler = null;
   const fetchCalls = [];
+  const loggerMessages = [];
   let gmailThreads = [];
   const gmailSearchCalls = [];
   let driveFileCounter = 0;
@@ -395,6 +401,7 @@ function createGasHarness(initialProps = {}) {
     scriptProps,
     postJson,
     fetchCalls,
+    loggerMessages,
     gmailSearchCalls,
     driveFolders,
     driveFiles,
@@ -2208,6 +2215,443 @@ test('delete_svg_poster clears movies.svg_poster_file_id under LockService and s
   const updated = listed.movies.find((m) => m.id === movie.id);
   assert.equal(updated.svg_poster_file_id, '');
 });
+
+test('backfillTmdbMetadata prefers original_title + year, falls back to title, and preserves existing user fields', () => {
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    TMDB_API_KEY: 'mock-backfill-v3-key'
+  });
+
+  // Movie 1: has original_title + valid year, existing Japanese title/director/cast/memo/rating/watched_date -> should hit on attempt 1 (original_title + year)
+  const m1 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      title: 'オッペンハイマー（ユーザー邦題）',
+      original_title: 'Oppenheimer',
+      release_date: '2023/07/21',
+      director: 'クリストファー・ノーラン（手入力）',
+      cast: 'キリアン・マーフィー',
+      watched_date: '2024-03-30',
+      rating: '5',
+      one_liner: '圧倒的な音響体験。',
+      memo: '絶対に上書きされたくない所感メモ。'
+    }
+  }).movie;
+
+  // Movie 2: original_title fails with & without year, title + year fails, falls back to title without year;
+  // has placeholder release_date '公開未定' and empty director/cast -> should fill placeholders and empty metadata
+  const m2 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      title: '秘密の短編映画',
+      original_title: 'Nonexistent Alias',
+      release_date: '公開未定',
+      director: '未定',
+      cast: '',
+      watched_date: '2024-05-01',
+      rating: '4',
+      memo: '手書きメモ保持確認'
+    }
+  }).movie;
+
+  // Movie 3: already has both tmdb_id and poster_url -> must be skipped completely
+  harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      title: 'すでに補完済みの作品',
+      tmdb_id: '77777',
+      poster_url: 'https://image.tmdb.org/t/p/w500/already.jpg',
+      watched_date: '2024-06-01'
+    }
+  });
+
+  const searchQueries = [];
+  harness.setUrlFetchHandler((url) => {
+    const parsed = new URL(url);
+    if (parsed.pathname === '/3/search/movie') {
+      const q = parsed.searchParams.get('query') || '';
+      const y = parsed.searchParams.get('year') || '';
+      searchQueries.push({ query: q, year: y });
+
+      if (q === 'Oppenheimer' && y === '2023') {
+        return {
+          status: 200,
+          body: { results: [{ id: 872585, title: 'オッペンハイマー' }] }
+        };
+      }
+      if (q === '秘密の短編映画' && y === '') {
+        return {
+          status: 200,
+          body: { results: [{ id: 990011, title: '秘密の短編映画' }] }
+        };
+      }
+      return { status: 200, body: { results: [] } };
+    }
+
+    if (parsed.pathname === '/3/movie/872585') {
+      return {
+        status: 200,
+        body: {
+          id: 872585,
+          title: 'TMDb邦題',
+          original_title: 'Oppenheimer',
+          release_date: '2023-07-19',
+          poster_path: '/oppenheimer.jpg',
+          genres: [{ id: 18, name: 'ドラマ' }, { id: 36, name: '歴史' }],
+          runtime: 181,
+          credits: {
+            crew: [{ job: 'Director', name: 'Christopher Nolan' }],
+            cast: [{ order: 0, name: 'Cillian Murphy' }]
+          }
+        }
+      };
+    }
+
+    if (parsed.pathname === '/3/movie/990011') {
+      return {
+        status: 200,
+        body: {
+          id: 990011,
+          title: 'TMDb秘密の短編',
+          original_title: 'Secret Short',
+          release_date: '2024-01-12',
+          poster_path: '/secret-short.jpg',
+          genres: [{ id: 9648, name: 'ミステリー' }],
+          runtime: 42,
+          credits: {
+            crew: [{ job: 'Director', name: '山田花子' }],
+            cast: [
+              { order: 1, name: '俳優B' },
+              { order: 0, name: '俳優A' }
+            ]
+          }
+        }
+      };
+    }
+
+    throw new Error(`Unexpected TMDb URL: ${url}`);
+  });
+
+  const beforeLocks = harness.getLockStats().lockAcquireCount;
+  const summary = JSON.parse(JSON.stringify(harness.sandbox.backfillTmdbMetadata(10)));
+
+  assert.deepEqual(summary, {
+    ok: true,
+    processed: 2,
+    updated: 2,
+    missed: 0,
+    remaining: 0,
+    missed_titles: []
+  });
+  assert.equal(harness.getLockStats().lockAcquireCount, beforeLocks + 1);
+  assert.equal(harness.getLockStats().lockHeld, false);
+  assert.ok(harness.loggerMessages.some((msg) => msg.includes('backfillTmdbMetadata summary')));
+
+  // Verify exact search fallback order:
+  // m1 matched immediately on original_title + year
+  // m2 had '公開未定' (no valid year), so tried original_title (no year) -> title (no year)
+  assert.deepEqual(searchQueries, [
+    { query: 'Oppenheimer', year: '2023' },
+    { query: 'Nonexistent Alias', year: '' },
+    { query: '秘密の短編映画', year: '' }
+  ]);
+
+  const all = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  const updatedM1 = all.movies.find((m) => m.id === m1.id);
+  assert.equal(updatedM1.tmdb_id, '872585');
+  assert.equal(updatedM1.poster_url, 'https://image.tmdb.org/t/p/w500/oppenheimer.jpg');
+  assert.equal(updatedM1.genres, 'ドラマ,歴史');
+  assert.equal(updatedM1.runtime_min, '181');
+  // Existing user fields must NOT be overwritten
+  assert.equal(updatedM1.title, 'オッペンハイマー（ユーザー邦題）');
+  assert.equal(updatedM1.director, 'クリストファー・ノーラン（手入力）');
+  assert.equal(updatedM1.cast, 'キリアン・マーフィー');
+  assert.equal(updatedM1.release_date, '2023/07/21');
+  assert.equal(updatedM1.memo, '絶対に上書きされたくない所感メモ。');
+  assert.equal(updatedM1.one_liner, '圧倒的な音響体験。');
+  assert.equal(updatedM1.rating, '5');
+  assert.equal(updatedM1.watched_date, '2024-03-30');
+
+  const updatedM2 = all.movies.find((m) => m.id === m2.id);
+  assert.equal(updatedM2.tmdb_id, '990011');
+  assert.equal(updatedM2.poster_url, 'https://image.tmdb.org/t/p/w500/secret-short.jpg');
+  assert.equal(updatedM2.genres, 'ミステリー');
+  assert.equal(updatedM2.runtime_min, '42');
+  // Placeholder/empty fields were filled while existing title & original_title & memo stayed intact
+  assert.equal(updatedM2.title, '秘密の短編映画');
+  assert.equal(updatedM2.original_title, 'Nonexistent Alias');
+  assert.equal(updatedM2.director, '山田花子');
+  assert.equal(updatedM2.cast, '俳優A、俳優B');
+  assert.equal(updatedM2.release_date, '2024-01-12');
+  assert.equal(updatedM2.memo, '手書きメモ保持確認');
+});
+
+test('backfillTmdbMetadata respects maxItems batching, tracks missed IDs in settings_cache, advances to watchlist, and supports resetTmdbBackfillMissed', () => {
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    TMDB_API_KEY: 'eyJhbGciOiJIUzI1NiJ9.mock-v4-bearer-token'
+  });
+
+  // 2 movies (1 missed, 1 matched on fallback 3: title + year) + 1 watchlist item
+  const missMovie = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      title: '架空の未登録映画',
+      original_title: 'Unmatched Ghost Film',
+      release_date: '2021/05/01'
+    }
+  }).movie;
+
+  const hitMovie = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_movie',
+    payload: {
+      title: '君たちはどう生きるか',
+      original_title: 'Wrong English Alias',
+      release_date: '2023/07/14'
+    }
+  }).movie;
+
+  const wlItem = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'upsert_watchlist',
+    payload: {
+      title: 'ブルータリスト',
+      original_title: 'The Brutalist',
+      release_date: '2024',
+      priority: 'high',
+      note: '劇場で観たい'
+    }
+  }).item;
+
+  const searchLog = [];
+  harness.setUrlFetchHandler((url, params) => {
+    // Verify Bearer v4 auth header is reused via fetchTmdbJson_
+    assert.equal(params.headers.Authorization, 'Bearer eyJhbGciOiJIUzI1NiJ9.mock-v4-bearer-token');
+    const parsed = new URL(url);
+
+    if (parsed.pathname === '/3/search/movie') {
+      const q = parsed.searchParams.get('query') || '';
+      const y = parsed.searchParams.get('year') || '';
+      searchLog.push({ query: q, year: y });
+
+      if (q === '君たちはどう生きるか' && y === '2023') {
+        return { status: 200, body: { results: [{ id: 508883 }] } };
+      }
+      if (q === 'The Brutalist' && y === '2024') {
+        return { status: 200, body: { results: [{ id: 549509 }] } };
+      }
+      return { status: 200, body: { results: [] } };
+    }
+
+    if (parsed.pathname === '/3/movie/508883') {
+      return {
+        status: 200,
+        body: {
+          id: 508883,
+          title: '君たちはどう生きるか',
+          original_title: '君たちはどう生きるか',
+          release_date: '2023-07-14',
+          poster_path: '/boy-heron.jpg',
+          genres: [{ id: 16, name: 'アニメーション' }],
+          runtime: 124,
+          credits: { crew: [{ job: 'Director', name: '宮崎駿' }], cast: [] }
+        }
+      };
+    }
+
+    if (parsed.pathname === '/3/movie/549509') {
+      return {
+        status: 200,
+        body: {
+          id: 549509,
+          title: 'ブルータリスト',
+          original_title: 'The Brutalist',
+          release_date: '2024-12-20',
+          poster_path: '/brutalist.jpg',
+          genres: [{ id: 18, name: 'ドラマ' }],
+          runtime: 215,
+          credits: {
+            crew: [{ job: 'Director', name: 'ブラディ・コーベット' }],
+            cast: [{ order: 0, name: 'エイドリアン・ブロディ' }]
+          }
+        }
+      };
+    }
+
+    throw new Error(`Unexpected TMDb URL: ${url}`);
+  });
+
+  // Batch 1 (maxItems = 2): processes missMovie (missed) and hitMovie (updated); watchlist remains (remaining = 1)
+  const run1 = JSON.parse(JSON.stringify(harness.sandbox.backfillTmdbMetadata(2)));
+  assert.deepEqual(run1, {
+    ok: true,
+    processed: 2,
+    updated: 1,
+    missed: 1,
+    remaining: 1,
+    missed_titles: ['架空の未登録映画']
+  });
+
+  // Verify 4-step fallback order was executed for missMovie, and 3-step fallback for hitMovie
+  assert.deepEqual(searchLog, [
+    { query: 'Unmatched Ghost Film', year: '2021' },
+    { query: 'Unmatched Ghost Film', year: '' },
+    { query: '架空の未登録映画', year: '2021' },
+    { query: '架空の未登録映画', year: '' },
+    { query: 'Wrong English Alias', year: '2023' },
+    { query: 'Wrong English Alias', year: '' },
+    { query: '君たちはどう生きるか', year: '2023' }
+  ]);
+
+  // Verify missed ID persisted in settings_cache
+  const afterRun1 = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  const missedEntry = afterRun1.settings_cache.find((c) => c.key === 'tmdb_backfill_missed_ids');
+  assert.ok(missedEntry);
+  assert.deepEqual(JSON.parse(missedEntry.value_json), [missMovie.id]);
+  assert.equal(afterRun1.movies.find((m) => m.id === hitMovie.id).tmdb_id, '508883');
+
+  // Batch 2 (maxItems = 2): skips missMovie automatically and processes remaining watchlist item -> remaining: 0
+  searchLog.length = 0;
+  const run2 = JSON.parse(JSON.stringify(harness.sandbox.backfillTmdbMetadata(2)));
+  assert.deepEqual(run2, {
+    ok: true,
+    processed: 1,
+    updated: 1,
+    missed: 0,
+    remaining: 0,
+    missed_titles: []
+  });
+  assert.deepEqual(searchLog, [{ query: 'The Brutalist', year: '2024' }]);
+
+  const afterRun2 = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  const updatedWl = afterRun2.watchlist.find((w) => w.id === wlItem.id);
+  assert.equal(updatedWl.tmdb_id, '549509');
+  assert.equal(updatedWl.poster_url, 'https://image.tmdb.org/t/p/w500/brutalist.jpg');
+  assert.equal(updatedWl.genres, 'ドラマ');
+  assert.equal(updatedWl.runtime_min, '215');
+  assert.equal(updatedWl.director, 'ブラディ・コーベット');
+  assert.equal(updatedWl.cast, 'エイドリアン・ブロディ');
+  assert.equal(updatedWl.note, '劇場で観たい');
+
+  // Batch 3: idempotent no-op when everything is either updated or missed
+  searchLog.length = 0;
+  const run3 = JSON.parse(JSON.stringify(harness.sandbox.backfillTmdbMetadata(2)));
+  assert.deepEqual(run3, {
+    ok: true,
+    processed: 0,
+    updated: 0,
+    missed: 0,
+    remaining: 0,
+    missed_titles: []
+  });
+  assert.equal(searchLog.length, 0);
+
+  // resetTmdbBackfillMissed clears missed list so missMovie becomes eligible again
+  const resetRes = JSON.parse(JSON.stringify(harness.sandbox.resetTmdbBackfillMissed()));
+  assert.deepEqual(resetRes, { ok: true, cleared: 1 });
+
+  const afterReset = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  const clearedEntry = afterReset.settings_cache.find((c) => c.key === 'tmdb_backfill_missed_ids');
+  assert.deepEqual(JSON.parse(clearedEntry.value_json), []);
+});
+
+test('1899-12-31 and year <= 1900 dates are normalized to 1900-01-01 on migration and excluded from yearly ai_viewing_profile', () => {
+  const harness = createGasHarness({
+    API_PASSCODE: 'secret-pass',
+    GEMINI_API_KEY: 'mock-gemini-key-1899',
+    LEGACY_SHEET_ID: 'legacy-1899-sheet'
+  });
+
+  // 1) Verify migrateFromLegacySheet normalizes 1899-12-31 & 1899/12/30 to 1900-01-01
+  const legacySs = new MockSpreadsheet('legacy-1899-sheet');
+  const shiftedDateObj = new Date('1899-12-30T15:00:00.000Z'); // 1899-12-31 JST
+  legacySs.addMockSheet(
+    new MockSheet('Sheet1', [
+      ['視聴日付', 'タイトル', '評価', 'id'],
+      ['1899-12-31', '時差ずれ作品A', 4, 'leg-1899-a'],
+      [shiftedDateObj, '時差ずれ作品B', 5, 'leg-1899-b'],
+      ['2026-04-10', '通常鑑賞作品C', 5, 'leg-2026-c']
+    ])
+  );
+  harness.externalSpreadsheets.set('legacy-1899-sheet', legacySs);
+
+  const migRes = JSON.parse(JSON.stringify(harness.sandbox.migrateFromLegacySheet()));
+  assert.equal(migRes.migratedMovies, 3);
+
+  const afterMig = harness.postJson({ passcode: 'secret-pass', action: 'list_all' });
+  assert.equal(afterMig.movies.find((m) => m.id === 'leg-1899-a').watched_date, '1900-01-01');
+  assert.equal(afterMig.movies.find((m) => m.id === 'leg-1899-b').watched_date, '1900-01-01');
+  assert.equal(afterMig.movies.find((m) => m.id === 'leg-2026-c').watched_date, '2026-04-10');
+
+  // 2) Inject a raw pre-existing '1899-12-31' row directly into the movies sheet
+  //    (simulating already-migrated rows in cine-log-db before this fix)
+  const moviesSheet = harness.activeSs.getSheetByName('movies');
+  const headers = moviesSheet.rows[0];
+  const raw1899Row = headers.map((col) => {
+    if (col === 'id') return 'existing-1899-row';
+    if (col === 'status') return 'logged';
+    if (col === 'source') return 'migrated';
+    if (col === 'title') return '既存シートの1899作品';
+    if (col === 'watched_date') return '1899-12-31';
+    if (col === 'rating') return '4';
+    return '';
+  });
+  moviesSheet.rows.push(raw1899Row);
+
+  // Requesting year: '1899' must reject with VALIDATION_ERROR (treated as unknown, 0 qualifying rows)
+  const res1899 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'ai_viewing_profile',
+    payload: { year: '1899' }
+  });
+  assert.equal(res1899.ok, false);
+  assert.equal(res1899.error, 'VALIDATION_ERROR');
+  assert.equal(harness.fetchCalls.length, 0);
+
+  // Requesting year: '2026' must include only 2026 movie and exclude 1899-12-31 & 1900-01-01
+  harness.setUrlFetchHandler(() => ({
+    status: 200,
+    body: {
+      candidates: [
+        {
+          content: {
+            parts: [
+              {
+                text: JSON.stringify({
+                  headline: '2026年の鑑賞記録',
+                  summary: '2026年の日付確定作品のみを集計しました。',
+                  favorite_themes: ['ドラマ'],
+                  style_tendency: '劇場中心',
+                  blind_spot_suggestion: '旧作特集'
+                })
+              }
+            ]
+          }
+        }
+      ]
+    }
+  }));
+
+  const res2026 = harness.postJson({
+    passcode: 'secret-pass',
+    action: 'ai_viewing_profile',
+    payload: { year: '2026' }
+  });
+  assert.equal(res2026.ok, true);
+  assert.equal(res2026.profile.movie_count, 1);
+
+  const reqBody = JSON.parse(harness.fetchCalls[0].params.payload);
+  const promptText = reqBody.contents[0].parts[0].text;
+  assert.ok(promptText.includes('通常鑑賞作品C'));
+  assert.ok(!promptText.includes('既存シートの1899作品'), '1899-12-31 must be excluded from yearly profile');
+  assert.ok(!promptText.includes('時差ずれ作品A'), 'Normalized 1900-01-01 must be excluded from yearly profile');
+});
+
 
 
 

@@ -21,6 +21,9 @@ var JST_TIMEZONE = 'Asia/Tokyo';
 var TMDB_API_BASE = 'https://api.themoviedb.org/3';
 var TMDB_POSTER_BASE = 'https://image.tmdb.org/t/p/w500';
 var TMDB_SEARCH_MAX_RESULTS = 8;
+var TMDB_BACKFILL_DEFAULT_MAX_ITEMS = 40;
+var TMDB_BACKFILL_SLEEP_MS = 150;
+var TMDB_BACKFILL_MISSED_CACHE_KEY = 'tmdb_backfill_missed_ids';
 var DEFAULT_GMAIL_TICKET_QUERY =
   '(TOHOシネマズ OR "T・ジョイ" OR KINEZO OR 109シネマズ OR MOVIX OR イオンシネマ OR "ユナイテッド・シネマ" OR シネマサンシャイン OR テアトルシネマ OR ヒューマントラストシネマ) (予約 OR 購入 OR チケット OR 座席 OR 鑑賞) newer_than:30d';
 var GMAIL_SEARCH_MAX_THREADS = 20;
@@ -340,6 +343,208 @@ function verifySvgFolderAccess() {
   };
 }
 
+/**
+ * Idempotent, batch-safe GAS editor function to backfill missing TMDb metadata
+ * (`tmdb_id`, `poster_url`, `genres`, `runtime_min`, and empty/placeholder
+ * `original_title`/`director`/`cast`/`release_date`) for `movies` then `watchlist`.
+ *
+ * Re-run from the GAS editor until `remaining === 0`.
+ */
+function backfillTmdbMetadata(maxItems) {
+  var limit = parseInt(maxItems, 10);
+  if (isNaN(limit) || limit <= 0) {
+    limit = TMDB_BACKFILL_DEFAULT_MAX_ITEMS;
+  }
+
+  var props = PropertiesService.getScriptProperties();
+  var credential = getTmdbCredential_(props);
+
+  initSheets();
+  var ss = getDbSpreadsheet_();
+  var moviesSheet = ss.getSheetByName('movies');
+  var watchlistSheet = ss.getSheetByName('watchlist');
+  var cacheSheet = ss.getSheetByName('settings_cache');
+
+  var rawMissed = readSettingsCacheJson_(cacheSheet, TMDB_BACKFILL_MISSED_CACHE_KEY, []);
+  var missedIdMap = {};
+  if (Array.isArray(rawMissed)) {
+    for (var m = 0; m < rawMissed.length; m++) {
+      var mid = trimString_(rawMissed[m]);
+      if (mid) {
+        missedIdMap[mid] = true;
+      }
+    }
+  }
+
+  var candidates = [];
+  var movies = readSheetObjects_(moviesSheet, SHEET_SCHEMAS.movies);
+  for (var i = 0; i < movies.length; i++) {
+    var mov = movies[i];
+    if (!mov.id || missedIdMap[mov.id]) {
+      continue;
+    }
+    if (!trimString_(mov.tmdb_id) || !trimString_(mov.poster_url)) {
+      candidates.push({ sheetName: 'movies', record: mov });
+    }
+  }
+
+  var watchlist = readSheetObjects_(watchlistSheet, SHEET_SCHEMAS.watchlist);
+  for (var w = 0; w < watchlist.length; w++) {
+    var wl = watchlist[w];
+    if (!wl.id || missedIdMap[wl.id]) {
+      continue;
+    }
+    if (!trimString_(wl.tmdb_id) || !trimString_(wl.poster_url)) {
+      candidates.push({ sheetName: 'watchlist', record: wl });
+    }
+  }
+
+  var batch = candidates.slice(0, limit);
+  var remaining = Math.max(0, candidates.length - batch.length);
+
+  var movieDetailsById = {};
+  var watchlistDetailsById = {};
+  var hasMoviePatches = false;
+  var hasWatchlistPatches = false;
+  var newlyMissedIds = [];
+  var missedTitles = [];
+  var sleepState = { hasFetched: false };
+
+  for (var b = 0; b < batch.length; b++) {
+    var item = batch[b];
+    var rec = item.record;
+    var displayTitle = trimString_(rec.title) || trimString_(rec.original_title) || rec.id;
+
+    var resolvedTmdbId = trimString_(rec.tmdb_id);
+    if (!/^\d+$/.test(resolvedTmdbId)) {
+      resolvedTmdbId = searchTmdbForBackfill_(credential, rec, sleepState);
+    }
+
+    if (!resolvedTmdbId) {
+      newlyMissedIds.push(rec.id);
+      missedTitles.push(displayTitle);
+      continue;
+    }
+
+    if (sleepState.hasFetched) {
+      sleepIfAvailable_(TMDB_BACKFILL_SLEEP_MS);
+    }
+    sleepState.hasFetched = true;
+
+    var detail = fetchTmdbMovieDetail_(credential, resolvedTmdbId);
+    var previewMerge = applyTmdbBackfillMerge_(rec, detail, '');
+
+    if (previewMerge.changed) {
+      if (item.sheetName === 'movies') {
+        movieDetailsById[rec.id] = detail;
+        hasMoviePatches = true;
+      } else {
+        watchlistDetailsById[rec.id] = detail;
+        hasWatchlistPatches = true;
+      }
+    }
+
+    // Track rows that still have no poster/tmdb_id after detail lookup so subsequent
+    // batch runs do not loop forever retrying the same row.
+    if (!trimString_(previewMerge.record.tmdb_id) || !trimString_(previewMerge.record.poster_url)) {
+      newlyMissedIds.push(rec.id);
+      if (!previewMerge.changed) {
+        missedTitles.push(displayTitle);
+      }
+    }
+  }
+
+  var updatedCount = 0;
+  if (hasMoviePatches || hasWatchlistPatches || newlyMissedIds.length > 0) {
+    withScriptLock_(function () {
+      initSheets();
+      var lockedSs = getDbSpreadsheet_();
+      var nowIso = getNowIso_();
+
+      if (hasMoviePatches) {
+        updatedCount += applyBackfillPatchesToSheet_(
+          lockedSs.getSheetByName('movies'),
+          SHEET_SCHEMAS.movies,
+          movieDetailsById,
+          nowIso
+        );
+      }
+      if (hasWatchlistPatches) {
+        updatedCount += applyBackfillPatchesToSheet_(
+          lockedSs.getSheetByName('watchlist'),
+          SHEET_SCHEMAS.watchlist,
+          watchlistDetailsById,
+          nowIso
+        );
+      }
+      if (newlyMissedIds.length > 0) {
+        var lockedCacheSheet = lockedSs.getSheetByName('settings_cache');
+        var currentMissed = readSettingsCacheJson_(
+          lockedCacheSheet,
+          TMDB_BACKFILL_MISSED_CACHE_KEY,
+          []
+        );
+        var mergedMissed = [];
+        var seenMissed = {};
+        if (Array.isArray(currentMissed)) {
+          for (var cm = 0; cm < currentMissed.length; cm++) {
+            var existingId = trimString_(currentMissed[cm]);
+            if (existingId && !seenMissed[existingId]) {
+              seenMissed[existingId] = true;
+              mergedMissed.push(existingId);
+            }
+          }
+        }
+        for (var nm = 0; nm < newlyMissedIds.length; nm++) {
+          var newId = trimString_(newlyMissedIds[nm]);
+          if (newId && !seenMissed[newId]) {
+            seenMissed[newId] = true;
+            mergedMissed.push(newId);
+          }
+        }
+        upsertSettingsCacheJson_(
+          lockedCacheSheet,
+          TMDB_BACKFILL_MISSED_CACHE_KEY,
+          mergedMissed,
+          nowIso
+        );
+      }
+    });
+  }
+
+  var summary = {
+    ok: true,
+    processed: batch.length,
+    updated: updatedCount,
+    missed: missedTitles.length,
+    remaining: remaining,
+    missed_titles: missedTitles
+  };
+  logInfo_('backfillTmdbMetadata summary: ' + JSON.stringify(summary));
+  return summary;
+}
+
+/**
+ * Clears `settings_cache.tmdb_backfill_missed_ids` so previously unmatched rows
+ * can be retried by `backfillTmdbMetadata()`.
+ */
+function resetTmdbBackfillMissed() {
+  var result = withScriptLock_(function () {
+    initSheets();
+    var ss = getDbSpreadsheet_();
+    var cacheSheet = ss.getSheetByName('settings_cache');
+    var existing = readSettingsCacheJson_(cacheSheet, TMDB_BACKFILL_MISSED_CACHE_KEY, []);
+    var clearedCount = Array.isArray(existing) ? existing.length : 0;
+    upsertSettingsCacheJson_(cacheSheet, TMDB_BACKFILL_MISSED_CACHE_KEY, [], getNowIso_());
+    return {
+      ok: true,
+      cleared: clearedCount
+    };
+  });
+  logInfo_('resetTmdbBackfillMissed: ' + JSON.stringify(result));
+  return result;
+}
+
 // ============================================================================
 // Action Handlers
 // ============================================================================
@@ -627,6 +832,14 @@ function handleGetTmdbDetail_(props, payload) {
     throw createError_('VALIDATION_ERROR', 'Valid numeric tmdb_id is required');
   }
 
+  return {
+    ok: true,
+    detail: fetchTmdbMovieDetail_(credential, tmdbId),
+    server_time: getNowIso_()
+  };
+}
+
+function fetchTmdbMovieDetail_(credential, tmdbId) {
   var data = fetchTmdbJson_(credential, '/movie/' + tmdbId, [
     ['language', 'ja-JP'],
     ['append_to_response', 'credits']
@@ -681,21 +894,183 @@ function handleGetTmdbDetail_(props, payload) {
   var resolvedTitle = trimString_(data && data.title) || trimString_(data && data.original_title);
 
   return {
-    ok: true,
-    detail: {
-      tmdb_id: data && data.id !== undefined && data.id !== null ? String(data.id) : tmdbId,
-      title: resolvedTitle,
-      original_title: trimString_(data && data.original_title),
-      release_date: trimString_(data && data.release_date),
-      poster_url: buildTmdbPosterUrl_(data && data.poster_path),
-      director: directors.join('、'),
-      cast: topCast.join('、'),
-      genres: genreNames.join(','),
-      runtime_min: runtimeMin,
-      overview: trimString_(data && data.overview)
-    },
-    server_time: getNowIso_()
+    tmdb_id: data && data.id !== undefined && data.id !== null ? String(data.id) : tmdbId,
+    title: resolvedTitle,
+    original_title: trimString_(data && data.original_title),
+    release_date: trimString_(data && data.release_date),
+    poster_url: buildTmdbPosterUrl_(data && data.poster_path),
+    director: directors.join('、'),
+    cast: topCast.join('、'),
+    genres: genreNames.join(','),
+    runtime_min: runtimeMin,
+    overview: trimString_(data && data.overview)
   };
+}
+
+function extractBackfillReleaseYear_(releaseDate) {
+  var trimmed = trimString_(releaseDate);
+  if (!trimmed) {
+    return '';
+  }
+  var match = trimmed.match(/^(\d{4})/);
+  if (!match) {
+    return '';
+  }
+  var yearNum = parseInt(match[1], 10);
+  if (isNaN(yearNum) || yearNum < 1900 || yearNum > 2100) {
+    return '';
+  }
+  return match[1];
+}
+
+function isBackfillPlaceholderText_(val) {
+  var trimmed = trimString_(val);
+  return trimmed === '' || trimmed === '未定' || trimmed === '公開未定';
+}
+
+function searchTmdbForBackfill_(credential, record, sleepState) {
+  var origTitle = trimString_(record && record.original_title);
+  var jpTitle = trimString_(record && record.title);
+  var releaseYear = extractBackfillReleaseYear_(record && record.release_date);
+
+  var attempts = [];
+  if (origTitle && releaseYear) {
+    attempts.push({ query: origTitle, year: releaseYear });
+  }
+  if (origTitle) {
+    attempts.push({ query: origTitle, year: '' });
+  }
+  if (jpTitle && releaseYear) {
+    attempts.push({ query: jpTitle, year: releaseYear });
+  }
+  if (jpTitle) {
+    attempts.push({ query: jpTitle, year: '' });
+  }
+
+  var seenAttempt = {};
+  for (var i = 0; i < attempts.length; i++) {
+    var attempt = attempts[i];
+    var dedupeKey = attempt.query.toLowerCase() + '||' + attempt.year;
+    if (seenAttempt[dedupeKey]) {
+      continue;
+    }
+    seenAttempt[dedupeKey] = true;
+
+    if (sleepState.hasFetched) {
+      sleepIfAvailable_(TMDB_BACKFILL_SLEEP_MS);
+    }
+    sleepState.hasFetched = true;
+
+    var params = [
+      ['query', attempt.query],
+      ['language', 'ja-JP'],
+      ['include_adult', 'false']
+    ];
+    if (attempt.year) {
+      params.push(['year', attempt.year]);
+    }
+
+    var data = fetchTmdbJson_(credential, '/search/movie', params);
+    var results = data && Array.isArray(data.results) ? data.results : [];
+    if (results.length > 0 && results[0] && results[0].id !== undefined && results[0].id !== null) {
+      var candidateId = trimString_(String(results[0].id));
+      if (/^\d+$/.test(candidateId)) {
+        return candidateId;
+      }
+    }
+  }
+
+  return '';
+}
+
+function applyTmdbBackfillMerge_(existingRecord, detail, nowIso) {
+  var merged = {};
+  for (var key in existingRecord) {
+    if (Object.prototype.hasOwnProperty.call(existingRecord, key)) {
+      merged[key] = existingRecord[key];
+    }
+  }
+
+  var changed = false;
+
+  var emptyOnlyFields = ['tmdb_id', 'poster_url', 'genres', 'runtime_min'];
+  for (var i = 0; i < emptyOnlyFields.length; i++) {
+    var f = emptyOnlyFields[i];
+    if (!trimString_(merged[f]) && trimString_(detail[f])) {
+      merged[f] = trimString_(detail[f]);
+      changed = true;
+    }
+  }
+
+  var placeholderFields = ['original_title', 'director', 'cast', 'release_date'];
+  for (var p = 0; p < placeholderFields.length; p++) {
+    var pf = placeholderFields[p];
+    if (isBackfillPlaceholderText_(merged[pf]) && trimString_(detail[pf])) {
+      merged[pf] = trimString_(detail[pf]);
+      changed = true;
+    }
+  }
+
+  if (changed && nowIso) {
+    merged.updated_at = nowIso;
+  }
+
+  return {
+    changed: changed,
+    record: merged
+  };
+}
+
+function applyBackfillPatchesToSheet_(sheet, schemaHeaders, detailsById, nowIso) {
+  if (!sheet || sheet.getLastRow() <= 1) {
+    return 0;
+  }
+  var grid = readSheetGridWithDisplay_(sheet);
+  if (grid.values.length <= 1) {
+    return 0;
+  }
+
+  var colIndexByHeader = buildHeaderMap_(grid.values[0], grid.displayValues[0] || []);
+  var idCol = colIndexByHeader.id !== undefined ? colIndexByHeader.id : 0;
+  var updatedCount = 0;
+
+  for (var r = 1; r < grid.values.length; r++) {
+    var row = grid.values[r];
+    var dispRow = grid.displayValues[r] || [];
+    var rowId = serializeColumnValue_('id', row[idCol], dispRow[idCol]);
+    if (!rowId || !Object.prototype.hasOwnProperty.call(detailsById, rowId)) {
+      continue;
+    }
+
+    var existing = {};
+    for (var c = 0; c < schemaHeaders.length; c++) {
+      var colName = schemaHeaders[c];
+      var idx = colIndexByHeader[colName];
+      existing[colName] = idx !== undefined
+        ? serializeColumnValue_(colName, row[idx], dispRow[idx])
+        : '';
+    }
+
+    var merged = applyTmdbBackfillMerge_(existing, detailsById[rowId], nowIso);
+    if (merged.changed) {
+      writeUpsertRow_(sheet, schemaHeaders, r + 1, merged.record);
+      updatedCount++;
+    }
+  }
+
+  return updatedCount;
+}
+
+function sleepIfAvailable_(ms) {
+  if (typeof Utilities !== 'undefined' && Utilities && typeof Utilities.sleep === 'function') {
+    Utilities.sleep(ms);
+  }
+}
+
+function logInfo_(message) {
+  if (typeof Logger !== 'undefined' && Logger && typeof Logger.log === 'function') {
+    Logger.log(String(message));
+  }
 }
 
 function getTmdbCredential_(props) {
@@ -1869,7 +2244,17 @@ function normalizeTitleKey_(rawTitle) {
 
 function isUnknownWatchedDateStr_(watchedDate) {
   var trimmed = trimString_(watchedDate);
-  return trimmed === '' || trimmed === '1900-01-01';
+  if (!trimmed) {
+    return true;
+  }
+  var match = trimmed.match(/^(\d{4})/);
+  if (match) {
+    var year = parseInt(match[1], 10);
+    if (!isNaN(year) && year <= 1900) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function collectTopCounts_(countsMap, limit) {
@@ -3526,26 +3911,43 @@ function serializeColumnValue_(colName, rawVal, dispVal) {
 // ============================================================================
 
 function normalizeYmdDate_(rawVal, dispVal) {
+  var resolved = '';
   if (rawVal === null || rawVal === undefined || rawVal === '') {
     var fallbackDisp = cleanNonGmtDisplay_(dispVal);
     if (!fallbackDisp) {
       return '';
     }
-    return parseDateStringToYmd_(fallbackDisp);
-  }
-
-  if (isDateObject_(rawVal)) {
+    resolved = parseDateStringToYmd_(fallbackDisp);
+  } else if (isDateObject_(rawVal)) {
     var cleanDisp = cleanNonGmtDisplay_(dispVal);
     if (cleanDisp) {
       var parsedFromDisp = parseDateStringToYmd_(cleanDisp);
       if (parsedFromDisp) {
-        return parsedFromDisp;
+        resolved = parsedFromDisp;
       }
     }
-    return formatDateAsiaTokyo_(rawVal);
+    if (!resolved) {
+      resolved = formatDateAsiaTokyo_(rawVal);
+    }
+  } else {
+    resolved = parseDateStringToYmd_(trimString_(rawVal));
   }
 
-  return parseDateStringToYmd_(trimString_(rawVal));
+  return normalizeUnknownLegacyYmd_(resolved);
+}
+
+function normalizeUnknownLegacyYmd_(ymdStr) {
+  if (!ymdStr) {
+    return '';
+  }
+  var match = String(ymdStr).match(/^(\d{4})/);
+  if (match) {
+    var year = parseInt(match[1], 10);
+    if (!isNaN(year) && year <= 1900) {
+      return '1900-01-01';
+    }
+  }
+  return ymdStr;
 }
 
 function parseDateStringToYmd_(str) {
