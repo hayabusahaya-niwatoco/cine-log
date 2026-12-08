@@ -386,12 +386,22 @@ export interface GasErrorResponse {
 export type GasApiResponse<T> = T | GasErrorResponse;
 
 /**
- * UX Guardrail helper: empty or `1900-01-01` represents an unknown watched date
- * and must be excluded from yearly statistics.
+ * UX Guardrail helper: empty or any date with year `<= 1900` (e.g. `1900-01-01`, `1899-12-31`)
+ * represents an unknown watched date and must be excluded from yearly archive buckets and statistics.
  */
 export function isUnknownWatchedDate(watchedDate: string): boolean {
   const trimmed = watchedDate.trim();
-  return trimmed === '' || trimmed === '1900-01-01';
+  if (!trimmed) {
+    return true;
+  }
+  const match = trimmed.match(/^(\d{4})/);
+  if (match) {
+    const year = Number.parseInt(match[1], 10);
+    if (!Number.isNaN(year) && year <= 1900) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

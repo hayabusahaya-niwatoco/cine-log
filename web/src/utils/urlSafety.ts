@@ -32,7 +32,7 @@ export function sanitizePosterUrl(rawUrl: string | undefined | null): string {
 
 /**
  * Extracts a 4-digit year from `watched_date` while strictly excluding
- * empty strings and `1900-01-01` (unknown watched dates).
+ * empty strings and unknown watched dates (year `<= 1900`, e.g. `1900-01-01`, `1899-12-31`).
  */
 export function extractWatchedYear(watchedDate: string): string | null {
   if (isUnknownWatchedDate(watchedDate)) {
